@@ -143,6 +143,8 @@ internal object OcrEngineStatus {
         used == "lens(empty)" -> "Google Lens (no text found)"
         used == "lens(error)" -> "Google Lens (request failed)"
         used == "lens(cancelled)" -> "Google Lens (cancelled)"
+        used == "lens(paused)" -> "Google Lens (limit reached)"
+        used == "lens(internal-error)" -> "Google Lens (internal error)"
         used == "mlkit(lens-error-fallback)" -> "ML Kit (Lens request failed)"
         used == "mlkit(lens-empty-fallback)" -> "ML Kit (Lens found no text)"
         used == "mlkit(lens-select-error)" -> "ML Kit (Lens unavailable)"
@@ -276,6 +278,13 @@ internal class RoutingOcrEngine : OcrEngine {
             // "no text found" while blocks were actually returned. The per-result label can never be stale.
             result.engineLabel = OcrEngineStatus.describe(selectedMode, used, fellBack)
             return result
+        } catch (e: OcrUnavailableException) {
+            // ML Kit model missing/failed must be said out loud, never a silent empty panel.
+            OcrEngineStatus.lastError = e.message ?: "ML Kit OCR unavailable"
+            OcrEngineStatus.toastOnce(appContext,
+                "ML Kit OCR model unavailable (${e.message ?: "unknown"}). " +
+                    "Download Engine v2 models in Menu → ADVANCED → WEBTOON TOOLS, or reinstall the app.")
+            throw e
         } finally {
             val actualLabel = OcrEngineStatus.describe(selectedMode, used, fellBack)
             OcrEngineStatus.finishRoute(statusTicket, foregroundRoute, actualLabel)
@@ -342,10 +351,10 @@ internal class RoutingOcrEngine : OcrEngine {
                 // back to ML Kit here silently turned every panel of a scan into an ML Kit read, which looked
                 // like "scan finished but everything is worse". Record it, fail this panel, keep Lens selected.
                 failure = (e.javaClass.simpleName + ": " + (e.message ?: "")).take(160)
-                Log.w("NovelStudioOCR", "lens failed unexpectedly (not a Lens fault, no ML Kit fallback)", e)
-                OcrEngineStatus.lastError = "lens ${script.name}: internal error $failure"
-                report("lens(internal-error)", false)
-                return OcrResult(emptyList())
+                // Still read the panel with ML Kit: a bug in the Lens path must not
+                // leave visible bubble text unread with no explanation.
+                Log.w("NovelStudioOCR", "lens failed unexpectedly; ML Kit fallback for this panel", e)
+                OcrEngineStatus.lastError = "lens ${script.name}: internal error $failure; using ML Kit"
             } catch (e: OutOfMemoryError) {
                 failure = "out of memory"
             }
@@ -357,22 +366,14 @@ internal class RoutingOcrEngine : OcrEngine {
                     report("lens(cancelled)", false)
                     return OcrResult(emptyList())
                 }
-                // Only a genuine connectivity / rate-limit failure may spend the ML Kit fallback. Anything else
-                // (a bug, a rejected key, a parse error) fails this panel and leaves Lens selected.
-                val retryable = LensFailure.isConnectivityOrLimit(failure)
-                if (!retryable) {
-                    OcrDiag.log("FALLBACK", "panel left unread: Lens error '$failure' is not a connectivity/limit fault; ML Kit NOT used")
-                    report("lens(error)", false)
-                    return OcrResult(emptyList())
-                }
-                // 5 panels in a row that never reached Lens means the connection (or the IP) is really down.
-                // Pausing is honest; silently reading the rest of the chapter with ML Kit is not.
-                if (LensFailure.recordUnreachable()) {
-                    OcrDiag.log("FALLBACK", "session paused: $failure after 5 consecutive unreachable panels")
+                // EVERY Lens failure reads this panel with ML Kit. Leaving visible
+                // bubble text unread because the error message did not match a
+                // keyword list is the silent failure Ashraf hit: boxes on screen,
+                // no text, no explanation. Lens stays selected for the next panel.
+                if (LensFailure.isConnectivityOrLimit(failure) && LensFailure.recordUnreachable()) {
+                    OcrDiag.log("FALLBACK", "Lens unreachable 5x ($failure); ML Kit reads panels until Lens answers")
                     OcrEngineStatus.toastOnce(appContext,
-                        "Lens limit reached. Please wait a few minutes or check your connection.")
-                    report("lens(paused)", false)
-                    return OcrResult(emptyList())
+                        "Lens limit reached — reading with ML Kit. Please wait a few minutes or check your connection.")
                 }
                 OcrDiag.log("FALLBACK", "panel used ML Kit: Lens failed with '$failure' (panel-only, next panel retries Lens)")
                 // This panel only: the next panel calls route() again and tries Lens first.
@@ -416,10 +417,12 @@ internal class RoutingOcrEngine : OcrEngine {
             // Empty Lens OCR is still a Lens result; keep engines independent.
             OcrEngineStatus.lastError = "Google Lens returned no usable text for ${script.name}; trying ML Kit fallback"
             Log.w("NovelStudioOCR", OcrEngineStatus.lastError)
-            // Lens answered normally (HTTP 200) and found no text: ML Kit on the same picture only repeats the work
-            // (1-2 s per art-only panel; in the report it found nothing every time). Set lensEmptyFallback=1 to bring it back.
+            // Lens answered (HTTP 200) but read nothing while bubbles are on screen:
+            // ML Kit MUST try the same picture. This was the main silent failure —
+            // lensEmptyFallback defaulted off, so the panel stayed unread and the
+            // user only saw boxes with no text. Set lensEmptyFallback=0 to opt out.
             if (lens != null && engineDetail?.contains("http=200") == true &&
-                appContext?.let { Prefs.get(it, "lensEmptyFallback", "0") } != "1") {
+                appContext?.let { Prefs.get(it, "lensEmptyFallback", "1") } == "0") {
                 report("lens(empty)", false)
                 lensThread.set(true)
                 return lens ?: OcrResult(emptyList())

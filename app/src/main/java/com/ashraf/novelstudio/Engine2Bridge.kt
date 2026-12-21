@@ -12,8 +12,11 @@ import kotlin.math.abs
  * Bridge between Webtoon Engine v2 (engine2 package) and the existing
  * Scan/Live pipeline.
  *
- * Engine v2 is OFF by default (pref "wmEngine2"). When Ashraf switches it on
- * in the menu and the models are downloaded, WebModeExtractor.readSlice hands
+ * Engine v2 is the PRIMARY OCR once its models are downloaded: with no
+ * explicit user choice (pref "wmEngine2" never saved) it is ON whenever the
+ * models are on the phone. An explicit menu OFF is respected. When the
+ * models are missing the caller must say so plainly (see statusFor) instead
+ * of silently running the old Lens/ML Kit path. WebModeExtractor.readSlice hands
  * each panel slice to engine2 instead of the old OCR/grouping/style chain:
  * detector finds bubble+text, crops go to PP-OCR, cleaning uses the bubble's
  * own interior colour (the black-background bug cannot recur). The output is
@@ -25,7 +28,32 @@ internal object Engine2Bridge {
 
     const val PREF = "wmEngine2"
 
-    fun enabled(context: Context): Boolean = Prefs.bool(context, PREF, false)
+    /**
+     * Explicit menu choice wins. With no saved choice, Engine v2 is ON as
+     * soon as a usable model set is downloaded — it is the primary OCR,
+     * not a hidden test switch.
+     */
+    fun enabled(context: Context): Boolean =
+        if (Prefs.has(context, PREF)) Prefs.bool(context, PREF, false)
+        else anyModelsReady(context)
+
+    /** True when the user never touched the switch (so missing models must be announced, not hidden). */
+    fun noExplicitChoice(context: Context): Boolean = !Prefs.has(context, PREF)
+
+    /** Detector + line detector + at least one recognizer on the phone. */
+    fun anyModelsReady(context: Context): Boolean =
+        Engine2Models.isReady(context, Engine2Models.DETECTOR) &&
+            Engine2Models.isReady(context, Engine2Models.LINE_DET) &&
+            (Engine2Models.isReady(context, Engine2Models.REC_KOREAN) ||
+                Engine2Models.isReady(context, Engine2Models.REC_CJK))
+
+    /** One plain line for the step chip: which OCR will read, or exactly what to download and where. */
+    fun statusFor(context: Context, lang: String): String = when {
+        !enabled(context) && Prefs.has(context, PREF) ->
+            "Engine v2 OFF in menu — old OCR"
+        modelsReady(context, lang) -> "Engine v2 PP-OCR"
+        else -> "Engine v2 models missing — download in Menu → ADVANCED → WEBTOON TOOLS → Webtoon Engine v2"
+    }
 
     fun setEnabled(context: Context, on: Boolean) = Prefs.putBool(context, PREF, on)
 

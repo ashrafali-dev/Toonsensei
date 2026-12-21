@@ -222,7 +222,10 @@ object Engine2Core {
      * clearly vertical crops.
      */
     fun shouldRotateForOcr(box: BoxF, lang: String): Boolean = when (lang) {
-        "ja" -> box.w <= box.h * 1.5f
+        // Stricter: near-square ja crops are often multi-column vertical, but
+        // clearly-wide ones are horizontal; 1.5x rotated readable horizontal
+        // text into garbage. Rotate only when not clearly horizontal.
+        "ja" -> box.w <= box.h * 1.15f
         "zh" -> box.h > box.w * 1.4f
         else -> false
     }

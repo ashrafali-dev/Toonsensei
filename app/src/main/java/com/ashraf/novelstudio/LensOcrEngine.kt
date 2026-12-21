@@ -73,14 +73,15 @@ internal class LensOcrEngine(context: Context) : OcrEngine {
 
     /** Force a genuine Lens request for manual Extract / Rescan instead of replaying cached OCR. */
     fun recognizeFresh(bitmap: Bitmap, script: OcrScript, fastMode: Boolean = false): OcrResult =
-        read(bitmap, script, fastMode = fastMode, bypassCache = true)
+        read(bitmap, script, fastMode = fastMode, bypassCache = true, skipBubblePrefilter = true)
 
     /**
      * The router can request a fallback pass after a partial read. Return the cached Lens result for
      * the same bitmap (read() hits its image cache) rather than reporting an artificial empty result,
      * which incorrectly changes the actual-engine status to ML Kit.
      */
-    override fun recognizeFallback(bitmap: Bitmap, script: OcrScript): OcrResult = read(bitmap, script)
+    override fun recognizeFallback(bitmap: Bitmap, script: OcrScript): OcrResult =
+        read(bitmap, script, skipBubblePrefilter = true)
 
     override fun close() { synchronized(cache) { cache.clear() } }
 
@@ -88,7 +89,7 @@ internal class LensOcrEngine(context: Context) : OcrEngine {
 
     private fun read(
         bitmap: Bitmap, script: OcrScript, fastMode: Boolean = false, bypassCache: Boolean = false,
-        skipBubblePrefilter: Boolean = false
+        skipBubblePrefilter: Boolean = false, jpegQuality: Int = JPEG_QUALITY
     ): OcrResult {
         if (bitmap.isRecycled) throw OcrUnavailableException("Google Lens: bitmap was recycled")
         if (bitmap.width < MIN_SIDE || bitmap.height < MIN_SIDE) return OcrResult(emptyList())
@@ -103,7 +104,7 @@ internal class LensOcrEngine(context: Context) : OcrEngine {
         }
 
         val t0 = SystemClock.elapsedRealtime()
-        val prepared = prepare(bitmap)
+        val prepared = prepare(bitmap, jpegQuality)
         val prepareMs = SystemClock.elapsedRealtime() - t0
         val keyStart = SystemClock.elapsedRealtime()
         val key = fnv64(prepared.jpeg) xor (prepared.w.toLong() shl 32) xor prepared.h.toLong()
@@ -225,6 +226,13 @@ internal class LensOcrEngine(context: Context) : OcrEngine {
             "script=${script.name} upload=${prepared.w}x${prepared.h}; $timing"
         OcrEngineStatus.setLensDiagnostic(diagnostic)
         if (lines.isEmpty()) Log.w(TAG, "NO_TEXT $diagnostic") else Log.i(TAG, "PARSED $diagnostic")
+        // NO_TEXT at quality 40 / 1600px resize can be unreadable small lettering,
+        // not absent text: retry once at quality 70, bypassing caches/prefilter.
+        if (lines.isEmpty() && jpegQuality < 70) {
+            Log.w(TAG, "NO_TEXT retry at JPEG quality 70")
+            return read(bitmap, script, fastMode, bypassCache = true,
+                skipBubblePrefilter = true, jpegQuality = 70)
+        }
         Breaker.success()
         remember(key, lines)
         // Remember the empty region so the same crop is not re-uploaded on the next scroll frame.
@@ -251,7 +259,7 @@ internal class LensOcrEngine(context: Context) : OcrEngine {
 
     private class Prepared(val jpeg: ByteArray, val w: Int, val h: Int)
 
-    private fun prepare(src: Bitmap): Prepared {
+    private fun prepare(src: Bitmap, jpegQuality: Int = JPEG_QUALITY): Prepared {
         var work: Bitmap = src
         var owned: Bitmap? = null
         try {
@@ -283,7 +291,7 @@ internal class LensOcrEngine(context: Context) : OcrEngine {
                     if (old != null && old !== src && !old.isRecycled) old.recycle()
                 }
             }
-            var jpeg = encode(work, JPEG_QUALITY)
+            var jpeg = encode(work, jpegQuality)
             if (jpeg.size > MAX_UPLOAD_BYTES) jpeg = encode(work, 25)
             var shrinkAttempt = 0
             while (jpeg.size > MAX_UPLOAD_BYTES && shrinkAttempt < 3 &&
@@ -854,7 +862,7 @@ internal class LensOcrEngine(context: Context) : OcrEngine {
         private const val MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 
         // Realtime screenshot reading is latency-sensitive; a slow endpoint must not stall the reader.
-        private const val FAST_TOTAL_DEADLINE_MS = 4_000L
+        private const val FAST_TOTAL_DEADLINE_MS = 6_000L
         private const val FAST_MIN_ATTEMPT_MS = 650L
         private const val FAST_MAX_ATTEMPTS = 2
         private const val CONNECT_MS = 7_000L
@@ -891,7 +899,7 @@ internal class LensOcrEngine(context: Context) : OcrEngine {
 
         private const val CACHE_SIZE = 32
         private const val CACHE_TTL_MS = 3 * 60_000L
-        private const val EMPTY_CACHE_TTL_MS = 20_000L
+        private const val EMPTY_CACHE_TTL_MS = 3_000L
         // Non-bubble pre-filter + region negative cache (see read()).
         private const val MIN_BUBBLE_AREA = 300L * 300L   // ~90k px: below this it is a UI/logo tile, not a bubble
         private const val MIN_BUBBLE_ASPECT = 1.2f        // bubbles are never ~1:1 square

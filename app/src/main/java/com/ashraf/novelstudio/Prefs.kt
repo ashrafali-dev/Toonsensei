@@ -133,6 +133,8 @@ Priority: Use the full chapter context to translate each sentence accurately, bu
     fun put(c: Context, k: String, v: String) = sp(c).edit().putString(k, v).apply()
     fun bool(c: Context, k: String): Boolean = sp(c).getBoolean(k, false)
     fun bool(c: Context, k: String, def: Boolean): Boolean = sp(c).getBoolean(k, def)
+    /** True only when the user explicitly saved this key (distinguishes "never chose" from "chose off"). */
+    fun has(c: Context, k: String): Boolean = sp(c).contains(k)
     fun putBool(c: Context, k: String, v: Boolean) = sp(c).edit().putBoolean(k, v).apply()
     /** The saved prompt if the user edited one; otherwise the one generated from the chosen languages. */
     fun prompt(c: Context): String =

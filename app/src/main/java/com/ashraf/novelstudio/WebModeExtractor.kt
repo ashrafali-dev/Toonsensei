@@ -2378,6 +2378,53 @@ internal class WebModeExtractor(
         }
 
         /**
+         * Whole-slice OCR read nothing but bubbles may be visible: run the bubble
+         * detector, crop each bubble/text box (expanded, upscaled when small) and
+         * OCR the crops. Returns blocks in slice coordinates + detector box count.
+         * This closes the structural gap where a missed bubble got no second try.
+         */
+        private fun detectorCropRetry(bmp: Bitmap, st: ScriptState): Pair<List<OcrBlock>, Int> {
+            if (!BubbleDetector.enabled(wv.context)) return emptyList<OcrBlock>() to 0
+            val dets = try { BubbleDetector.detect(wv.context, bmp) } catch (_: Throwable) { null }
+                ?: return emptyList<OcrBlock>() to 0
+            val boxes = dets.filter {
+                it.label == BubbleDetectorCore.CLS_BUBBLE || it.label == BubbleDetectorCore.CLS_TEXT_BUBBLE
+            }.take(24)
+            val outBlocks = ArrayList<OcrBlock>()
+            for (d in boxes) {
+                val padX = ((d.r - d.l) * 0.08f).toInt().coerceAtLeast(6)
+                val padY = ((d.b - d.t) * 0.08f).toInt().coerceAtLeast(6)
+                val l = (d.l - padX).coerceAtLeast(0); val t = (d.t - padY).coerceAtLeast(0)
+                val r = (d.r + padX).coerceAtMost(bmp.width); val b = (d.b + padY).coerceAtMost(bmp.height)
+                if (r - l < 24 || b - t < 16) continue
+                var crop: Bitmap? = null
+                try {
+                    crop = Bitmap.createBitmap(bmp, l, t, r - l, b - t)
+                    val scale = if (crop.width < 480) 2 else 1
+                    val ocrBmp = if (scale == 2)
+                        Bitmap.createScaledBitmap(crop, crop.width * 2, crop.height * 2, true) else crop
+                    val res = engine.recognizeRegion(ocrBmp, st.current)
+                    if (ocrBmp !== crop) ocrBmp.recycle()
+                    for (blk in res.blocks) {
+                        if (blk.text.isBlank()) continue
+                        outBlocks.add(blk.copy(
+                            left = l + blk.left / scale, top = t + blk.top / scale,
+                            cx = l + blk.cx / scale, cy = t + blk.cy / scale,
+                            w = blk.w / scale, h = blk.h / scale,
+                            fontPx = if (blk.fontPx > 0f) blk.fontPx / scale else blk.fontPx,
+                            polygon = emptyList()
+                        ))
+                    }
+                } catch (_: Throwable) {
+                } finally {
+                    try { crop?.recycle() } catch (_: Throwable) {}
+                }
+            }
+            OcrDiag.log("CROP_RETRY", "detectorBoxes=${boxes.size} linesRead=${outBlocks.size} slice=${bmp.width}x${bmp.height}")
+            return outBlocks to boxes.size
+        }
+
+        /**
          * OCR one slice and describe every block: its text (one line = one paragraph for the chatbot)
          * and where it sat on the full image. [texts] and [out] stay index-aligned.
          */
@@ -2392,10 +2439,24 @@ internal class WebModeExtractor(
             // writing, PP-OCR reads the crop, cleaning samples inside the bubble.
             // On any failure (including a detected region OCR could not read) it
             // appends nothing and the restored Scan/Live engine below runs.
+            val engine2Lang = when (st.current) {
+                OcrScript.KOREAN -> "ko"; OcrScript.JAPANESE -> "ja"
+                OcrScript.CHINESE -> "zh"; OcrScript.LATIN -> "en"
+            }
+            val engine2Status = Engine2Bridge.statusFor(wv.context, engine2Lang)
+            if (engine2Status.contains("models missing")) {
+                // Never silently run the old path: say what to download and where.
+                progress("OCR: $engine2Status", 0)
+                OcrEngineStatus.toastOnce(wv.context, engine2Status + " (about 55 MB). Old OCR reads meanwhile.")
+            }
+            val outBeforeEngine2 = out.size
             if (Engine2Bridge.processSlice(
                     wv.context, bmp, st.current, y0, sample, fullW, fullH, x0, src, texts, out
                 )
-            ) return
+            ) {
+                progress("Detector+OCR (Engine v2 PP-OCR): ${out.size - outBeforeEngine2} bubbles read", 0)
+                return
+            }
             val outBefore = out.size
             var groupMs = 0L
             var ocrMs = 0L
@@ -2435,13 +2496,36 @@ internal class WebModeExtractor(
             }
             // Our own Bengali overlay can be inside a screen capture: never treat it as source text.
             val dropOwnBengali = Langs.target(wv.context) == "Bengali"
-            val blocks = OcrPost.joinTiltedStacks(OcrPost.mergeNeighbours(
+            var blocks = OcrPost.joinTiltedStacks(OcrPost.mergeNeighbours(
                 (preRecognized ?: recognize(bmp, st, fastMode, forceFresh)).blocks.filter {
                     it.text.isNotBlank() && !(dropOwnBengali && OcrPost.isMostlyBengaliScript(it.text))
                 }, bmp))
             ocrMs = android.os.SystemClock.elapsedRealtime() - tOcr
             lineCount = blocks.size
-            if (blocks.isEmpty()) return
+            if (blocks.isEmpty()) {
+                // Bubbles can be visible while whole-slice OCR reads nothing (Lens
+                // empty, small lettering). Retry inside detector boxes before
+                // giving up, and say the counts on the step chip either way.
+                val ocrName = when (Prefs.get(wv.context, "ocrEngine", "mlkit")) {
+                    "lens" -> "Google Lens + ML Kit fallback"; else -> "ML Kit"
+                }
+                val retry = detectorCropRetry(bmp, st)
+                if (retry.first.isEmpty()) {
+                    progress("Detector: ${retry.second} boxes · OCR ($ocrName): 0 lines read", 0)
+                    OcrDiag.log("OCR_EMPTY", "slice=${bmp.width}x${bmp.height} detectorBoxes=${retry.second} engine=$ocrName")
+                    return
+                }
+                progress("Detector: ${retry.second} boxes · OCR ($ocrName): ${retry.first.size} lines read (crop retry)", 0)
+                blocks = retry.first
+                lineCount = blocks.size
+            }
+            val lensDiag = OcrEngineStatus.currentLensDiagnostic()
+            val lensHttp = Regex("http=(\\d+)").find(lensDiag)?.groupValues?.get(1)
+            val lensBlocks = Regex("blocksAfterNoise=(\\d+)").find(lensDiag)?.groupValues?.get(1)
+            progress(
+                "OCR: ${blocks.size} lines read" +
+                    (if (lensHttp != null) " · Lens HTTP $lensHttp blocks ${lensBlocks ?: "?"}" else ""), 0
+            )
             val rects = blocks.map { WmBubbleStyle.rectOf(it, bmp.width, bmp.height) }
             val k = sample.toFloat()
             // Optional bubble / lettering detector (one model run per slice; null when not installed/enabled).

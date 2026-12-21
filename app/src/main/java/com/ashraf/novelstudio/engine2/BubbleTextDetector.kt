@@ -67,9 +67,12 @@ class BubbleTextDetector(context: Context) {
         )
         val sizeTensor = OnnxTensor.createTensor(
             env,
-            // RT-DETR orig_target_sizes is [height, width]; (w,h) scaled every
-            // box wrong on non-square slices.
-            LongBuffer.wrap(longArrayOf(slice.height.toLong(), slice.width.toLong())),
+            // Pass (640,640) like the main detector: boxes come back in model
+            // space and we scale them ourselves below. Passing the slice size
+            // depended on the [height,width] vs [width,height] convention and
+            // shifted every box on non-square slices — crops then cut empty
+            // artwork and OCR returned nothing.
+            LongBuffer.wrap(longArrayOf(640L, 640L)),
             longArrayOf(1, 2),
         )
         val out = ArrayList<Detection>()
@@ -83,10 +86,12 @@ class BubbleTextDetector(context: Context) {
             for (i in scores.indices) {
                 if (scores[i] < scoreThr) continue
                 val b = boxes[i]
+                val sx = slice.width / 640f
+                val sy = slice.height / 640f
                 out.add(
                     Detection(
                         labels[i].toInt(), scores[i],
-                        BoxF(b[0], b[1] + yOffset, b[2], b[3] + yOffset),
+                        BoxF(b[0] * sx, b[1] * sy + yOffset, b[2] * sx, b[3] * sy + yOffset),
                     )
                 )
             }

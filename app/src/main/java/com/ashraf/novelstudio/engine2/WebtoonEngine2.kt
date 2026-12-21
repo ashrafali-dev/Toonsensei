@@ -56,14 +56,28 @@ class WebtoonEngine2(context: Context) {
         val regions = Engine2Core.pairRegions(dets)
         val (cleaned, cleanResults) = BubbleCleaner.cleanPage(page, regions)
         val out = regions.mapIndexed { i, region ->
-            val cropBox = region.textBox.expand(8f)
+            // Proportional expand (12% of box size, min 8px): a fixed 8px
+            // clipped edge glyphs on large bubbles.
+            val pad = maxOf(8f, maxOf(region.textBox.w, region.textBox.h) * 0.12f)
+            val cropBox = region.textBox.expand(pad)
                 .clamp(page.width.toFloat(), page.height.toFloat())
-            val crop = Bitmap.createBitmap(
+            val rawCrop = Bitmap.createBitmap(
                 page,
                 cropBox.x1.toInt(), cropBox.y1.toInt(),
                 maxOf(1, (cropBox.x2 - cropBox.x1).toInt()),
                 maxOf(1, (cropBox.y2 - cropBox.y1).toInt()),
             )
+            // White border + alpha flatten: recognisers read edge glyphs
+            // poorly when text touches the crop edge or alpha is transparent.
+            val border = 12
+            val crop = Bitmap.createBitmap(
+                rawCrop.width + border * 2, rawCrop.height + border * 2,
+                Bitmap.Config.ARGB_8888
+            )
+            android.graphics.Canvas(crop).apply {
+                drawColor(0xFFFFFFFF.toInt())
+                drawBitmap(rawCrop, border.toFloat(), border.toFloat(), null)
+            }
             val text = ocr.readCrop(crop, lang)
             val bgSample = cleanResults[i].bg
             val bg = if (bgSample != null) {

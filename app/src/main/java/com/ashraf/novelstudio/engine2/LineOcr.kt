@@ -57,7 +57,16 @@ class LineOcr(context: Context) {
 
     /** Read one detector crop. [lang]: "ko", "ja", "zh", "en". */
     fun readCrop(cropIn: Bitmap, lang: String): String {
-        var crop = cropIn
+        // Flatten alpha onto white first: transparent pixels read as black
+        // in the recogniser and can swallow dark lettering.
+        var crop = if (cropIn.hasAlpha()) {
+            val flat = Bitmap.createBitmap(cropIn.width, cropIn.height, Bitmap.Config.ARGB_8888)
+            android.graphics.Canvas(flat).apply {
+                drawColor(0xFFFFFFFF.toInt())
+                drawBitmap(cropIn, 0f, 0f, null)
+            }
+            flat
+        } else cropIn
         if (Engine2Core.shouldRotateForOcr(
                 BoxF(0f, 0f, crop.width.toFloat(), crop.height.toFloat()), lang
             )
@@ -112,7 +121,12 @@ class LineOcr(context: Context) {
             mask[y * w + x] = prob[0][y][x] > 0.3f
         }
         val boxes = componentsToBoxes(mask, w, h)
-        if (boxes.isEmpty()) return listOf(crop)
+        if (boxes.isEmpty()) {
+            // DBNet found no line: only a clearly single-line crop may go to
+            // the recogniser whole. A multi-line bubble sent as one line
+            // reads as garbage/empty and hides the real failure.
+            return if (crop.height <= crop.width * 0.45f) listOf(crop) else emptyList()
+        }
         val sx = crop.width.toFloat() / w
         val sy = crop.height.toFloat() / h
         return boxes.sortedBy { it.cy }.map { b ->
