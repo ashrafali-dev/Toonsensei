@@ -3101,6 +3101,7 @@ return t.length>=40?'TXT:'+t:'';
         (Prefs.get(this, "scanStepMs", "0").toLongOrNull() ?: 0L).coerceIn(0L, 5_000L)
 
     private var forceLoadHandler: ScriptHandler? = null
+    private var unlockCopyHandler: ScriptHandler? = null
 
     // ---- Auto chatbot adapter: remembers, per chatbot site, that script clicks are ignored and only a real
     // touch sends. The first time costs one failed click + a rescue tap; from then on the tap comes straight away.
@@ -3186,6 +3187,31 @@ return t.length>=40?'TXT:'+t:'';
 
     private fun menuForceLoadLabel(): String =
         "⚡ Force-load images (experimental): " + if (forceLoadOn()) "ON" else "OFF"
+
+    private fun unlockCopyOn(): Boolean = Prefs.get(this, "unlockCopy", "1") == "1"
+
+    /** Unlock-copy only runs in Novel mode: Scan/Live pages keep the site's own behaviour. */
+    private fun shouldUnlockCopyNow(): Boolean = unlockCopyOn() && currentReadMode() == ReadMode.NOVEL
+
+    /**
+     * (Re)installs or removes the unlock-copy document-start script on the novel pane and,
+     * unless [injectNow] is false, applies the change to the page already open.
+     */
+    private fun applyUnlockCopy(injectNow: Boolean = true) {
+        try {
+            unlockCopyHandler?.remove()
+            unlockCopyHandler = null
+            if (shouldUnlockCopyNow() && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                unlockCopyHandler = WebViewCompat.addDocumentStartJavaScript(novelWv, Js.UNLOCK_COPY, setOf("*"))
+            }
+            if (injectNow && ::novelWv.isInitialized) {
+                novelWv.evaluateJavascript(if (shouldUnlockCopyNow()) Js.UNLOCK_COPY else Js.UNLOCK_COPY_OFF, null)
+            }
+        } catch (_: Exception) { }
+    }
+
+    private fun menuUnlockCopyLabel(): String =
+        "📋 Unlock copy (select text on any site): " + if (unlockCopyOn()) "ON" else "OFF"
 
     private fun menuScanIntervalLabel(): String =
         "📸 Scan capture interval: " + scanStepMsPref().let { if (it == 0L) "Auto (fast, learns per site)" else "max $it ms" }
@@ -3653,6 +3679,7 @@ return t.length>=40?'TXT:'+t:'';
         novelWv.webViewClient = NovelClient()
         novelWv.webChromeClient = NovelChrome()
         applyForceLoadImages()
+        applyUnlockCopy(injectNow = false)
         Js.sendHoldMs = sendHoldPref()
         CrashLog.install(this)
         chatWv.webViewClient = ChatClient()
@@ -5791,6 +5818,7 @@ return t.length>=40?'TXT:'+t:'';
             }
         }
         if (target != ReadMode.NOVEL) Prefs.put(this, "lastToonSub", if (target == ReadMode.REALTIME) "rt" else "scan")
+        applyUnlockCopy()
         refreshModeChip()
         trackReadModeSelection()
     }
@@ -6474,6 +6502,7 @@ return t.length>=40?'TXT:'+t:'';
 
         override fun onPageCommitVisible(view: WebView?, url: String?) {
             if (darkMode() == 2) view?.evaluateJavascript(Js.DARK_ON, null)
+            if (view === novelWv && shouldUnlockCopyNow()) view.evaluateJavascript(Js.UNLOCK_COPY, null)
             // Qidian pulls in many slow resources, so onPageFinished can come seconds after the
             // chapter text is already in the DOM. Start looking right at first paint; the
             // stability check in pollExtract / the saved-translation check guards against
@@ -10158,7 +10187,7 @@ Do not invent text. Keep each translation short enough to fit a speech bubble.
             "🧠 What the App Learned About This Site",
             "🔬 OCR Log — copy everything",
             "🧹 Clear OCR Log (then reproduce the problem)",
-            menuDetectorLabel(), menuRealtimeAutoOcrLabel(), menuEngine2Label()
+            menuDetectorLabel(), menuRealtimeAutoOcrLabel(), menuEngine2Label(), menuUnlockCopyLabel()
         )
         // Rows that are not offered here. Their underlying features and code remain unchanged.
         val hidden = setOf(2, 6, 8, 10, 11, 13, 17, 18, 25)
@@ -10167,7 +10196,7 @@ Do not invent text. Keep each translation short enough to fit a speech bubble.
             7 to Ic.RELOAD, 9 to Ic.MOON, 12 to Ic.SPARK, 14 to Ic.BOLT, 15 to Ic.SHIELD,
             16 to Ic.RELOAD, 19 to Ic.BOOK, 20 to Ic.TEXT, 21 to Ic.SLIDERS, 23 to Ic.TEXT, 24 to Ic.LOCK,
             27 to Ic.SHIELD, 28 to Ic.TEXT, 29 to Ic.SLIDERS, 30 to Ic.BOLT, 31 to Ic.GLOBE, 32 to Ic.SPARK, 33 to Ic.SPARK, 34 to Ic.BOLT, 35 to Ic.SPARK, 36 to Ic.TEXT, 37 to Ic.TEXT, 38 to Ic.TEXT,
-            39 to Ic.RELOAD, 40 to Ic.CLOCK, 41 to Ic.CLOCK, 22 to Ic.SEARCH, 42 to Ic.SEARCH, 43 to Ic.BOLT, 44 to Ic.CLOCK, 45 to Ic.SEARCH, 46 to Ic.SPARK, 47 to Ic.SPARK, 48 to Ic.BOLT, 49 to Ic.RELOAD, 50 to Ic.SEARCH, 51 to Ic.SPARK, 52 to Ic.SEARCH, 53 to Ic.SLIDERS, 54 to Ic.SPARK, 55 to Ic.BOLT, 56 to Ic.SHARE, 57 to Ic.SEARCH, 58 to Ic.SEARCH, 59 to Ic.RELOAD, 60 to Ic.SEARCH, 61 to Ic.BOLT, 62 to Ic.SPARK
+            39 to Ic.RELOAD, 40 to Ic.CLOCK, 41 to Ic.CLOCK, 22 to Ic.SEARCH, 42 to Ic.SEARCH, 43 to Ic.BOLT, 44 to Ic.CLOCK, 45 to Ic.SEARCH, 46 to Ic.SPARK, 47 to Ic.SPARK, 48 to Ic.BOLT, 49 to Ic.RELOAD, 50 to Ic.SEARCH, 51 to Ic.SPARK, 52 to Ic.SEARCH, 53 to Ic.SLIDERS, 54 to Ic.SPARK, 55 to Ic.BOLT, 56 to Ic.SHARE, 57 to Ic.SEARCH, 58 to Ic.SEARCH, 59 to Ic.RELOAD, 60 to Ic.SEARCH, 61 to Ic.BOLT, 62 to Ic.SPARK, 63 to Ic.TEXT
         )
         // Everyday rows stay open; everything technical lives behind one ADVANCED fold.
         val daily = listOf(
@@ -10175,7 +10204,7 @@ Do not invent text. Keep each translation short enough to fit a speech bubble.
             "LIBRARY" to listOf(0, 4, 1, 3),
             "TRANSLATE" to listOf(5, 33, 54, 7),
             "OCR" to listOf(53, 50, 57, 58, 59, 60),
-            "READER" to listOf(9, 20, 23),
+            "READER" to listOf(9, 20, 23, 63),
             "APP" to listOf(55)
         )
         val advanced = listOf(
@@ -10327,6 +10356,12 @@ Do not invent text. Keep each translation short enough to fit a speech bubble.
                 }
                 53 -> { dlg.dismiss(); ocrModelsDialog() }
                 62 -> { dlg.dismiss(); engine2Dialog() }
+                63 -> {
+                    Prefs.put(this, "unlockCopy", if (unlockCopyOn()) "0" else "1")
+                    applyUnlockCopy()
+                    refresh(i, menuUnlockCopyLabel())
+                    toast(if (unlockCopyOn()) "📋 Unlock copy ON — long-press text to select and copy" else "Unlock copy OFF")
+                }
                 51 -> {
                     val on = !Prefs.bool(this, "ocrRescan", true)
                     Prefs.putBool(this, "ocrRescan", on)
