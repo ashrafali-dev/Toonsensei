@@ -295,7 +295,6 @@ object Glass {
 }
 
 /** Square icon button with a round ripple. */
- with a round ripple. */
 internal fun Context.iconButton(ic: Ic, desc: String, sizeDp: Int = 22, boxDp: Int = 44, color: Int = UiTheme.iconIdle, onClick: () -> Unit): ImageView =
     ImageView(this).apply {
         setImageDrawable(IconDrawable(ic, color))
