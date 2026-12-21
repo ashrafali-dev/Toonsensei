@@ -1,6 +1,5 @@
 package com.ashraf.novelstudio
 
-import android.animation.ValueAnimator
 import android.app.Dialog
 import android.graphics.Color
 import android.graphics.Outline
@@ -140,7 +139,7 @@ class MainActivity : Activity() {
     private val failedRetryTries = HashMap<String, Int>()
     // Scanning: how often the chatbot answered in a form that could not be matched to the bubbles.
     private val scanFallbackTries = HashMap<String, Int>()
-    // The last chapter whose translation failed; tapping the centre ⚡ again sends exactly this text again.
+    // The last chapter whose translation failed; tapping the centre again sends exactly this text again.
     private var lastFailedChapter: Chapter? = null
     private var scanFallbackDialog: AlertDialog? = null
     private val failedRetryRunnable = Runnable { retryFailedChapters() }
@@ -231,7 +230,7 @@ class MainActivity : Activity() {
         requestForceOcrArea(src, x, y, rw, rh)
     }
 
-    // ---- Manual extract: active while Auto Real-time OCR is off (menu ⚡ row) -------------------------------
+    // ---- Manual extract: active while Auto Real-time OCR is off (menu row) -------------------------------
     // Turning "Auto Real-time OCR" off does not disable real-time mode; it switches one-tap crop extracts on.
     private fun manualExtractOn(): Boolean = !Prefs.bool(this, "rtAutoOcrEnabled", true)
 
@@ -896,7 +895,7 @@ class MainActivity : Activity() {
         rtPausedForReOcr = true
         aheadOcrHandle?.cancel(); aheadOcrHandle = null; aheadOcrSeq++
         aheadOcrStage = ""; aheadOcrPct = -1
-        val sel = RescanSelector(this, UiTheme.accentA, { fl, ft, fr, fb ->
+        val sel = RescanSelector(this, UiTheme.accent, { fl, ft, fr, fb ->
             val ov = rescanOverlay
             if (ov != null) {
                 val a = IntArray(2); val w = IntArray(2)
@@ -2634,7 +2633,6 @@ return t.length>=40?'TXT:'+t:'';
     private lateinit var tabCountBtn: TextView
     private lateinit var content: FrameLayout
     private lateinit var scanDot: View
-    private var scanDotPhase = false
 
     private data class ActivityDotStatus(
         val key: String,
@@ -2716,7 +2714,7 @@ return t.length>=40?'TXT:'+t:'';
                         "Chatbot translating a prefetched chapter"
                     )
                     else -> ActivityDotStatus(
-                        "chatbot-translation", 0xFFFF80AB.toInt(),
+                        "chatbot-translation", 0xFF8AB4F8.toInt(),
                         if (livePanel) "Chatbot translating visible panels" else "Chatbot translating chapter"
                     )
                 }
@@ -2727,7 +2725,7 @@ return t.length>=40?'TXT:'+t:'';
             val color = when {
                 stage.contains("loading image") || stage.contains("fetching image") -> 0xFF40C4FF.toInt()
                 stage.contains("writing") || stage.contains("placing") || stage.contains("bubble") -> 0xFF64FFDA.toInt()
-                else -> 0xFFB388FF.toInt()
+                else -> 0xFF8AB4F8.toInt()
             }
             statuses.add(ActivityDotStatus("visible-ocr", color, "Current panel/chapter OCR: " +
                 webModeStage.ifBlank { "reading visible panels" }))
@@ -2807,9 +2805,9 @@ return t.length>=40?'TXT:'+t:'';
             // Say WHICH reading is running and with WHICH engine. One merged "Reading the page" label (and one
             // timer) hid whether the 56 s were spent on the screen in front of the reader or on panels ahead.
             keys.contains("visible-ocr") ->
-                { text = "Reading this screen · " + snapshot.ocrEngine; color = 0xFFB388FF.toInt() }
+                { text = "Reading this screen · " + snapshot.ocrEngine; color = 0xFF8AB4F8.toInt() }
             keys.contains("next-chapter-ocr") ->
-                { text = "Reading next chapter · " + snapshot.ocrEngine; color = 0xFFB388FF.toInt() }
+                { text = "Reading next chapter · " + snapshot.ocrEngine; color = 0xFF8AB4F8.toInt() }
             keys.contains("read-ahead-ocr") ->
                 { text = "Reading ahead · " + snapshot.ocrEngine; color = 0xFF7E57C2.toInt() }
             keys.contains("placement") -> { text = "Adding the translation"; color = 0xFF64FFDA.toInt() }
@@ -2820,7 +2818,7 @@ return t.length>=40?'TXT:'+t:'';
                     3 -> "Checking the answer"
                     else -> "Translating"
                 }
-                color = 0xFFFF80AB.toInt()
+                color = 0xFF8AB4F8.toInt()
             }
             else -> { text = null; color = 0 }
         }
@@ -2957,12 +2955,7 @@ return t.length>=40?'TXT:'+t:'';
                 if (::modeChipDot.isInitialized) (modeChipDot.background as? GradientDrawable)?.setColor(status.color)
                 refreshModeChip()
                 updateActivityChip(statuses)
-                if (status.blinking) {
-                    scanDotPhase = !scanDotPhase
-                    scanDot.alpha = if (scanDotPhase) 1f else 0.22f
-                } else {
-                    scanDot.alpha = 1f
-                }
+                scanDot.alpha = 1f // static status dot: never blinks
             }
             handler.postDelayed(this, 450L)
         }
@@ -3005,11 +2998,13 @@ return t.length>=40?'TXT:'+t:'';
     private lateinit var tabRail: HorizontalScrollView
     private lateinit var shortcutScroll: HorizontalScrollView
     private lateinit var addressBox: LinearLayout
-    private lateinit var progressPct: TextView
+    private lateinit var progressStopBtn: TextView
+    private lateinit var progressOpenBtn: TextView
+    private var readyChapter: Chapter? = null   // next chapter already translated by Ahead, waiting to be opened
+    private var jobLinesDone = 0                // markers already present in the running job's reply
     private lateinit var snackView: TextView
     private var snackHide: Runnable? = null
     private var progressShown = false
-    private var pulse: ValueAnimator? = null
 
     // state
     private var mode = Mode.SPLIT
@@ -3135,7 +3130,7 @@ return t.length>=40?'TXT:'+t:'';
         (Prefs.get(this, "sendHoldMs", "0").toLongOrNull() ?: 0L).coerceIn(0L, 15_000L)
 
     private fun menuScanFastLabel(): String =
-        "⚡ Scan OCR: " + if (Prefs.get(this, "scanFastFirst", "1") == "1") "fast first (quick)" else "full passes (slow, thorough)"
+        "Scan OCR: " + if (Prefs.get(this, "scanFastFirst", "1") == "1") "fast first (quick)" else "full passes (slow, thorough)"
 
     private fun menuBatchLabel(): String =
         "📦 Realtime batching: " + listOf("Small (fast text)", "Balanced", "Big", "Max (fewest requests)")[rtBatchLevel()]
@@ -3186,7 +3181,7 @@ return t.length>=40?'TXT:'+t:'';
     }
 
     private fun menuForceLoadLabel(): String =
-        "⚡ Force-load images (experimental): " + if (forceLoadOn()) "ON" else "OFF"
+        "Force-load images (experimental): " + if (forceLoadOn()) "ON" else "OFF"
 
     private fun unlockCopyOn(): Boolean = Prefs.get(this, "unlockCopy", "1") == "1"
 
@@ -3521,16 +3516,16 @@ return t.length>=40?'TXT:'+t:'';
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
-    // ================================================================== theme ("Aurora Glass", see Ui.kt)
+    // ================================================================== theme (Material 3 dark, see Ui.kt)
     private val cBg = UiTheme.bg
-    private val cSurface = 0xFF0C0E15.toInt()
-    private val cPill = 0xFF171A24.toInt()
-    private val cChip = 0xFF1D2130.toInt()
-    private val cField = 0xFF141722.toInt()
-    private val cFieldStroke = 0xFF2A2F42.toInt()
-    private val cStroke = 0xFF262B3C.toInt()
-    private val cCard = 0xFF141722.toInt()
-    private val cCardActive = 0xFF1C2238.toInt()
+    private val cSurface = UiTheme.sheet
+    private val cPill = UiTheme.surface
+    private val cChip = UiTheme.surfaceHigh
+    private val cField = UiTheme.surface
+    private val cFieldStroke = 0xFF3A3F47.toInt()
+    private val cStroke = 0xFF2E3238.toInt()
+    private val cCard = UiTheme.surface
+    private val cCardActive = UiTheme.surfaceHigh
     private val cTxt = UiTheme.text
     private val cDim = UiTheme.dim
     private val cAccent = UiTheme.accent
@@ -3591,12 +3586,12 @@ return t.length>=40?'TXT:'+t:'';
         if (onLong != null) setOnLongClickListener { onLong(); true }
     }
 
-    /** Segment of the chatbot selector; the active one is filled with the accent gradient. */
+    /** Segment of the chatbot selector; the active one is filled with the solid accent. */
     private fun botChip(label: String, active: Boolean, onClick: () -> Unit, onLong: (() -> Unit)?): TextView = TextView(this).apply {
         text = label
         textSize = 12.5f
         typeface = if (active) boldMedium else medium
-        setTextColor(if (active) Color.WHITE else UiTheme.dim)
+        setTextColor(if (active) UiTheme.onAccent else UiTheme.dim)
         gravity = Gravity.CENTER
         setPadding(dp(15), 0, dp(15), 0)
         background = if (active) Glass.accent(this@MainActivity, 17) else Glass.ripple(this@MainActivity, null, 17)
@@ -3611,19 +3606,7 @@ return t.length>=40?'TXT:'+t:'';
             it.layoutParams = LinearLayout.LayoutParams(0, dp(46), 1f)
         }
 
-    private fun appBackground(): Drawable {
-        fun glow(cx: Float, cy: Float, color: Int, radiusDp: Int) = GradientDrawable().apply {
-            gradientType = GradientDrawable.RADIAL_GRADIENT
-            gradientRadius = dp(radiusDp).toFloat()
-            setGradientCenter(cx, cy)
-            colors = intArrayOf(color, color and 0x00FFFFFF)
-        }
-        return LayerDrawable(arrayOf(
-            ColorDrawable(UiTheme.bg),
-            glow(0.05f, 0.0f, 0x387B8CFF, 340),
-            glow(1.0f, 1.0f, 0x2EB27CFF, 380)
-        ))
-    }
+    private fun appBackground(): Drawable = ColorDrawable(UiTheme.bg)
 
     // ---- floating message (replaces the system Toast, which cannot be styled)
     private fun showSnack(msg: String) {
@@ -3634,12 +3617,10 @@ return t.length>=40?'TXT:'+t:'';
                 return@runOnUiThread
             }
             snackHide?.let { handler.removeCallbacks(it) }
-            snackView.animate().cancel()
             snackView.text = msg
+            snackView.alpha = 1f
+            snackView.translationY = 0f
             snackView.visibility = View.VISIBLE
-            snackView.alpha = 0f
-            snackView.translationY = dp(16).toFloat()
-            snackView.animate().alpha(1f).translationY(0f).setDuration(190).start()
             val r = Runnable { hideSnack() }
             snackHide = r
             handler.postDelayed(r, (2200L + msg.length * 28L).coerceAtMost(6500L))
@@ -3648,8 +3629,7 @@ return t.length>=40?'TXT:'+t:'';
 
     private fun hideSnack() {
         if (!::snackView.isInitialized) return
-        snackView.animate().alpha(0f).translationY(dp(10).toFloat()).setDuration(170)
-            .withEndAction { snackView.visibility = View.GONE }.start()
+        snackView.visibility = View.GONE
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -3880,20 +3860,6 @@ return t.length>=40?'TXT:'+t:'';
                     // (menu, mode sheet, restored preference after leaving Realtime).
                     if (barsLockedForToon != webModeOn()) syncToonBars()
                 }
-                MotionEvent.ACTION_MOVE -> {
-                    // Chrome-style bars: finger moving up (page scrolls down) hides them,
-                    // a light pull the other way brings them back.
-                    // WebToon Realtime / Scanning keep the bars still: sliding them resizes the WebView,
-                    // which jerks the scroll and moves the page under the translated text bubbles.
-                    if (event.pointerCount == 1 && !barsLockedForToon) {
-                        val d = event.rawY - barMoveLastY
-                        barMoveLastY = event.rawY
-                        if (d != 0f && (d > 0f) != (barMoveAccum > 0f)) barMoveAccum = 0f
-                        barMoveAccum += d
-                        if (barMoveAccum < -dp(32)) { setBarsHidden(true); barMoveAccum = 0f }
-                        else if (barMoveAccum > dp(16)) { setBarsHidden(false); barMoveAccum = 0f }
-                    }
-                }
                 MotionEvent.ACTION_UP -> {
                     val dy = event.y - pullDownStartY
                     val dx = kotlin.math.abs(event.x - pullDownStartX)
@@ -3960,8 +3926,8 @@ return t.length>=40?'TXT:'+t:'';
             ellipsize = android.text.TextUtils.TruncateAt.END
             setOnEditorActionListener { _, _, _ -> go(this.text.toString()); true }
             onFocusChangeListener = View.OnFocusChangeListener { _, has ->
-                searchShortcutsVisible = has
-                shortcutScroll.visibility = if (has) View.VISIBLE else View.GONE
+                searchShortcutsVisible = false
+                shortcutScroll.visibility = View.GONE
                 addressBox.background = Glass.field(this@MainActivity, 19, has)
             }
             addTextChangedListener(object : TextWatcher {
@@ -4046,7 +4012,7 @@ return t.length>=40?'TXT:'+t:'';
         val browserChrome = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(topWrap, LinearLayout.LayoutParams(MP, WC))
-            addView(shortcutScroll, LinearLayout.LayoutParams(MP, WC))
+            // No link/shortcut row under the address bar; the progress line is added here below.
         }
 
         chromeTopView = browserChrome
@@ -4072,64 +4038,74 @@ return t.length>=40?'TXT:'+t:'';
             addView(chatWv, LinearLayout.LayoutParams(MP, 0, 1f))
         }
 
-        // ================= translation status card (floats over the page)
+        // ================= translation progress: thin static line under the address bar,
+        // one line of text ("Translating Chapter 12 · 83/115 lines") with Stop, or
+        // "Chapter 13 ready" with Open when Ahead has finished the next chapter.
         progressBar = BookwormProgress(this)
         progressTv = TextView(this).apply {
-            textSize = 13.5f
+            textSize = 13f
             typeface = medium
             setTextColor(UiTheme.text)
             maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
         }
-        progressPct = TextView(this).apply {
-            textSize = 13.5f
+        progressStopBtn = TextView(this).apply {
+            text = "Stop"
+            textSize = 13f
             typeface = boldMedium
-            setTextColor(0xFFCFD5FF.toInt())
+            setTextColor(UiTheme.accent)
+            gravity = Gravity.CENTER
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            background = Glass.ripple(this@MainActivity, null, 16)
+            contentDescription = "Stop translation"
+            setOnClickListener { cancelAll() }
         }
-        val progStop = iconButton(Ic.CLOSE, "Stop translation", 13, 28, UiTheme.iconIdle) { cancelAll() }.apply {
-            background = Glass.ripple(this@MainActivity, Glass.oval(0x1FFFFFFF))
+        progressOpenBtn = TextView(this).apply {
+            text = "Open"
+            textSize = 13f
+            typeface = boldMedium
+            setTextColor(UiTheme.onAccent)
+            gravity = Gravity.CENTER
+            setPadding(dp(14), dp(6), dp(14), dp(6))
+            background = Glass.accent(this@MainActivity, 16)
+            contentDescription = "Open ready chapter"
+            visibility = View.GONE
+            setOnClickListener {
+                val ready = readyChapter ?: return@setOnClickListener
+                readyChapter = null
+                updateProgressUi()
+                go(ready.url)
+            }
         }
-        val progIcon = ImageView(this).apply { setImageDrawable(IconDrawable(Ic.GLOBE, UiTheme.accent)) }
         val progRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            addView(progIcon, LinearLayout.LayoutParams(dp(18), dp(18)))
-            addView(progressTv, LinearLayout.LayoutParams(0, WC, 1f).also { it.marginStart = dp(9) })
-            addView(progressPct, LinearLayout.LayoutParams(WC, WC).also { it.marginStart = dp(8) })
-            addView(progStop, LinearLayout.LayoutParams(dp(28), dp(28)).also { it.marginStart = dp(8) })
+            addView(progressTv, LinearLayout.LayoutParams(0, WC, 1f))
+            addView(progressStopBtn, LinearLayout.LayoutParams(WC, WC).also { it.marginStart = dp(8) })
+            addView(progressOpenBtn, LinearLayout.LayoutParams(WC, WC).also { it.marginStart = dp(8) })
         }
         progressBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
-            clipChildren = false // lets the mascot's sparkles overshoot the bar a little
-            setPadding(dp(14), dp(10), dp(10), dp(6))
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(0xF2282C3E.toInt(), 0xF2181B28.toInt())
-            ).apply {
-                cornerRadius = dp(20).toFloat()
-                setStroke(dp(1), 0x668C9CFF)
-            }
-            elevation = dp(10).toFloat()
+            setPadding(dp(16), 0, dp(8), dp(4))
+            setBackgroundColor(UiTheme.bg)
+            addView(progressBar, LinearLayout.LayoutParams(MP, dp(3)))
             addView(progRow, LinearLayout.LayoutParams(MP, WC))
-            addView(progressBar, LinearLayout.LayoutParams(MP, dp(44)).also { it.topMargin = dp(2) })
         }
+        browserChrome.addView(progressBox, LinearLayout.LayoutParams(MP, WC))
 
         togglePill = TextView(this).apply {
             textSize = 12.5f
             typeface = boldMedium
-            setTextColor(Color.WHITE)
+            setTextColor(UiTheme.onAccent)
             gravity = Gravity.CENTER
             setPadding(dp(14), 0, dp(17), 0)
             compoundDrawablePadding = dp(8)
-            val gi = IconDrawable(Ic.GLOBE, Color.WHITE)
+            val gi = IconDrawable(Ic.GLOBE, UiTheme.onAccent)
             gi.setBounds(0, 0, dp(16), dp(16))
             setCompoundDrawablesRelative(gi, null, null, null)
             visibility = View.GONE
-            background = GradientDrawable(
-                GradientDrawable.Orientation.LEFT_RIGHT,
-                intArrayOf(0xEB7B8CFF.toInt(), 0xEBB27CFF.toInt())
-            ).apply { cornerRadius = dp(19).toFloat() }
+            background = Glass.accent(this@MainActivity, 19)
             elevation = dp(8).toFloat()
             setOnClickListener { toggleView() }
         }
@@ -4142,7 +4118,7 @@ return t.length>=40?'TXT:'+t:'';
             gravity = Gravity.CENTER
             setPadding(dp(10), 0, dp(12), 0)
             compoundDrawablePadding = dp(5)
-            val bi = IconDrawable(Ic.BOLT, Color.WHITE)
+            val bi = IconDrawable(Ic.TRANSLATE, Color.WHITE)
             bi.setBounds(0, 0, dp(12), dp(12))
             setCompoundDrawablesRelative(bi, null, null, null)
             elevation = dp(8).toFloat()
@@ -4165,7 +4141,6 @@ return t.length>=40?'TXT:'+t:'';
             addView(novelBox, FrameLayout.LayoutParams(MP, MP))
             addView(chatBox, FrameLayout.LayoutParams(MP, MP))
             addView(modeTransitionCover, FrameLayout.LayoutParams(MP, MP))
-            addView(progressBox, FrameLayout.LayoutParams(MP, WC, Gravity.TOP).also { it.setMargins(dp(10), dp(10), dp(10), 0) })
             addView(togglePill, FrameLayout.LayoutParams(WC, dp(38), Gravity.BOTTOM or Gravity.END).also { it.setMargins(0, 0, dp(12), dp(12)) })
             addView(prefetchChip, FrameLayout.LayoutParams(WC, dp(28), Gravity.BOTTOM or Gravity.START).also { it.setMargins(dp(12), 0, 0, dp(12)) })
             scanDot = View(this@MainActivity).apply {
@@ -4332,12 +4307,10 @@ return t.length>=40?'TXT:'+t:'';
             setTextColor(UiTheme.text)
             maxWidth = dp(330)
             setPadding(dp(18), dp(12), dp(18), dp(12))
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(0xF2292D3F.toInt(), 0xF2181B28.toInt())
-            ).apply {
+            background = GradientDrawable().apply {
+                setColor(UiTheme.surfaceHigh)
                 cornerRadius = dp(22).toFloat()
-                setStroke(dp(1), 0x38FFFFFF)
+                setStroke(dp(1), UiTheme.strokeSoft)
             }
             elevation = dp(16).toFloat()
             visibility = View.GONE
@@ -4351,10 +4324,8 @@ return t.length>=40?'TXT:'+t:'';
             addView(contentHolder, LinearLayout.LayoutParams(MP, 0, 1f))
             addView(dockWrap, LinearLayout.LayoutParams(MP, WC))
         }
-        floatBoltHost = FrameLayout(this).apply {
-            visibility = View.GONE
-            elevation = dp(12).toFloat()
-        }
+        // Bars are always present; there is no floating-button host any more.
+        floatBoltHost = FrameLayout(this).apply { visibility = View.GONE }
         modeOverlay = ModeSwitchOverlay(this)
         tourOverlay = TourOverlay(this)
         homeView = HomeView(this).apply {
@@ -4369,7 +4340,6 @@ return t.length>=40?'TXT:'+t:'';
             addView(main, FrameLayout.LayoutParams(MP, MP))
             addView(homeView, FrameLayout.LayoutParams(MP, MP))
             addView(modeOverlay, FrameLayout.LayoutParams(dp(230), dp(230), Gravity.CENTER))
-            addView(floatBoltHost, FrameLayout.LayoutParams(dp(60), dp(60), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).also { it.bottomMargin = dp(20) })
             addView(snackView, FrameLayout.LayoutParams(WC, WC, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).also { it.bottomMargin = dp(106) })
             addView(tourOverlay, FrameLayout.LayoutParams(MP, MP))
         }
@@ -4436,16 +4406,16 @@ return t.length>=40?'TXT:'+t:'';
     // ------------------------------------------------------------------ guided tour
 
     private fun tourSteps(): List<TourOverlay.Step> = listOf(
-        TourOverlay.Step("Novel", "Reading a novel? Tap Novel, open a chapter, then tap the bolt button.") {
+        TourOverlay.Step("Novel", "Reading a novel? Tap Novel, open a chapter, then tap the Translate button.") {
             tourOverlay.rectOf(modeCapsule, modeCapsule.segmentBounds(0))
         },
-        TourOverlay.Step("Bolt button", "Tap it to read the page and send it for translation. It works in Novel and Scan modes.") {
+        TourOverlay.Step("Translate button", "Tap it to read the page and send it for translation. It works in Novel and Scan modes.") {
             tourOverlay.rectOf(extractBtn)
         },
         TourOverlay.Step("Ahead", "Bottom left. When it says Ahead ON, the app quietly loads the next chapter and translates it while you read, so it is ready when you go on. It uses more chatbot messages and works in Novel and Scan mode (not Live). Tap it to switch ON or OFF.") {
             if (::prefetchChip.isInitialized && prefetchChip.isShown) tourOverlay.rectOf(prefetchChip) else null
         },
-        TourOverlay.Step("Scan", "For webtoons and comics. Tap Scan, open the comic, then tap the bolt button to start scanning.") {
+        TourOverlay.Step("Scan", "For webtoons and comics. Tap Scan, open the comic, then tap the Translate button to start scanning.") {
             tourOverlay.rectOf(modeCapsule, modeCapsule.segmentBounds(1))
         },
         TourOverlay.Step("Missed a bubble?", "In Scan and Live mode this search button appears on the right. If a bubble was missed or only half translated, tap it, drag the six dots over that bubble, then tap Read this area. Only that spot is read and translated again; the rest of the page stays as it is, and other work pauses meanwhile.") {
@@ -4562,9 +4532,10 @@ return t.length>=40?'TXT:'+t:'';
             text = "Save"
             textSize = 16f
             typeface = boldMedium
-            setTextColor(Color.WHITE)
+            setTextColor(UiTheme.onAccent)
             gravity = Gravity.CENTER
-            background = GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(UiTheme.accentA, UiTheme.accentB)).apply {
+            background = GradientDrawable().apply {
+                setColor(UiTheme.accent)
                 cornerRadius = dp(26).toFloat()
             }
             isClickable = true
@@ -4872,7 +4843,7 @@ return t.length>=40?'TXT:'+t:'';
         if (!::tabStrip.isInitialized) return
         tabStrip.removeAllViews()
         if (::tabCountBtn.isInitialized) tabCountBtn.text = browserTabs.size.toString()
-        if (::tabRail.isInitialized) tabRail.visibility = if (browserTabs.size > 1) View.VISIBLE else View.GONE
+        if (::tabRail.isInitialized) tabRail.visibility = View.GONE // no tab/link row under the address bar
 
         var activeChip: View? = null
         browserTabs.forEachIndexed { i, tab ->
@@ -4924,8 +4895,6 @@ return t.length>=40?'TXT:'+t:'';
             it.background = Glass.ripple(this, Glass.solid(this, 0x12FFFFFF, 16, UiTheme.strokeSoft), 16)
             it.layoutParams = LinearLayout.LayoutParams(dp(32), dp(32)).also { lp -> lp.setMargins(dp(3), dp(4), dp(6), dp(4)) }
         })
-        val target = activeChip
-        if (target != null && ::tabRail.isInitialized) tabRail.post { tabRail.smoothScrollTo(maxOf(0, target.left - dp(60)), 0) }
     }
 
     private fun saveCurrentTabState() {
@@ -5067,16 +5036,15 @@ return t.length>=40?'TXT:'+t:'';
         val pad = dp(14)
         val gap = dp(10)
         val colW = (resources.displayMetrics.widthPixels - pad * 2 - gap) / 2
-        val cardH = (colW * 1.34f).toInt()
+        val cardH = dp(148)
 
         lateinit var dialog: Dialog
-        val root = FrameLayout(this).apply { setBackgroundColor(0xEB07080D.toInt()) }
+        val root = FrameLayout(this).apply { setBackgroundColor(UiTheme.bg) }
         val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
-        // ---- header: "Tabs" + count, options, close
         val title = TextView(this).apply {
             text = "Tabs"
-            textSize = 25f
+            textSize = 22f
             setTextColor(UiTheme.text)
             typeface = boldMedium
         }
@@ -5084,9 +5052,9 @@ return t.length>=40?'TXT:'+t:'';
             textSize = 12.5f
             typeface = boldMedium
             gravity = Gravity.CENTER
-            setTextColor(0xFFCFD5FF.toInt())
+            setTextColor(UiTheme.accent)
             setPadding(dp(10), 0, dp(10), 0)
-            background = Glass.solid(this@MainActivity, 0x387B8CFF, 11)
+            background = Glass.solid(this@MainActivity, UiTheme.surface, 11, UiTheme.strokeSoft)
             layoutParams = LinearLayout.LayoutParams(WC, dp(22)).also { it.marginStart = dp(10) }
         }
         val optionsBtn = iconButton(Ic.DOTS, "Tab options", 22, 44) { showTabOptions(dialog) }
@@ -5094,7 +5062,7 @@ return t.length>=40?'TXT:'+t:'';
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(pad, dp(12), dp(6), dp(4))
+            setPadding(pad, dp(10), dp(6), dp(2))
             addView(title)
             addView(countChip)
             addView(View(this@MainActivity), LinearLayout.LayoutParams(0, 1, 1f))
@@ -5103,7 +5071,7 @@ return t.length>=40?'TXT:'+t:'';
         }
         column.addView(header, LinearLayout.LayoutParams(MP, WC))
 
-        // ---- search
+        // ---- search (real filter over title and URL)
         val searchIcon = ImageView(this).apply { setImageDrawable(IconDrawable(Ic.SEARCH, UiTheme.dim)) }
         val searchInput = EditText(this).apply {
             hint = "Search tabs"
@@ -5126,7 +5094,7 @@ return t.length>=40?'TXT:'+t:'';
         }
         column.addView(searchBox, LinearLayout.LayoutParams(MP, dp(42)).also { it.setMargins(pad, dp(6), pad, dp(8)) })
 
-        // ---- grid
+        // ---- two-column tab cards
         val emptyView = TextView(this).apply {
             text = "No tabs match your search"
             textSize = 14f
@@ -5137,7 +5105,7 @@ return t.length>=40?'TXT:'+t:'';
         }
         val grid = GridLayout(this).apply {
             columnCount = 2
-            setPadding(pad - gap / 2, dp(2), pad - gap / 2, dp(110))
+            setPadding(pad - gap / 2, dp(2), pad - gap / 2, dp(10))
         }
         val gridHolder = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -5150,28 +5118,32 @@ return t.length>=40?'TXT:'+t:'';
             addView(gridHolder, ViewGroup.LayoutParams(MP, WC))
         }
         column.addView(scroll, LinearLayout.LayoutParams(MP, 0, 1f))
-        root.addView(column, FrameLayout.LayoutParams(MP, MP))
 
-        // ---- "New tab" pill
+        // ---- full-width New tab at the bottom
         val newTab = TextView(this).apply {
             text = "New tab"
             textSize = 15f
             typeface = boldMedium
-            setTextColor(Color.WHITE)
+            setTextColor(UiTheme.onAccent)
             gravity = Gravity.CENTER
-            setPadding(dp(20), 0, dp(26), 0)
             compoundDrawablePadding = dp(8)
-            val pi = IconDrawable(Ic.PLUS, Color.WHITE, 2.2f)
+            val pi = IconDrawable(Ic.PLUS, UiTheme.onAccent, 2.2f)
             pi.setBounds(0, 0, dp(20), dp(20))
             setCompoundDrawablesRelative(pi, null, null, null)
-            background = Glass.accent(this@MainActivity, 27)
-            elevation = dp(12).toFloat()
+            background = Glass.accent(this@MainActivity, 16)
             setOnClickListener {
                 dialog.dismiss()
                 newBrowserTab("https://www.google.com/")
             }
         }
-        root.addView(newTab, FrameLayout.LayoutParams(WC, dp(54), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).also { it.bottomMargin = dp(26) })
+        column.addView(newTab, LinearLayout.LayoutParams(MP, dp(54)).also { it.setMargins(pad, dp(8), pad, dp(14)) })
+        root.addView(column, FrameLayout.LayoutParams(MP, MP))
+
+        fun chapterOf(tab: BrowserTab): String {
+            val m = Regex("(?i)(?:chapter|chap|ch|episode|ep)[^0-9]{0,3}([0-9]+(?:\\.[0-9]+)?)")
+                .find(tab.label + " " + tab.url)
+            return if (m != null) "Chapter " + m.groupValues[1] else ""
+        }
 
         fun refreshCards(query: String) {
             grid.removeAllViews()
@@ -5181,100 +5153,83 @@ return t.length>=40?'TXT:'+t:'';
             countChip.text = if (query.isBlank()) "${browserTabs.size}" else "${list.size}/${browserTabs.size}"
             emptyView.visibility = if (list.isEmpty()) View.VISIBLE else View.GONE
 
-            list.forEachIndexed { pos, pair ->
+            list.forEach { pair ->
                 val i = pair.index
                 val tab = pair.value
                 val active = i == activeTabIndex
-                loadTabThumbnail(tab)
+                val host = tabHost(tab)
+                val chapter = chapterOf(tab)
 
-                val card = FrameLayout(this).apply {
-                    background = Glass.solid(this@MainActivity, 0xFF12141D.toInt(), 22)
-                    clipToOutline = true
-                    elevation = dp(if (active) 10 else 3).toFloat()
+                val card = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(12), dp(10), dp(8), dp(10))
+                    background = Glass.solid(
+                        this@MainActivity, UiTheme.surface, 16,
+                        if (active) UiTheme.accent else UiTheme.strokeSoft, if (active) 2f else 1f
+                    )
                     layoutParams = GridLayout.LayoutParams().apply {
                         width = colW
                         height = cardH
                         setMargins(gap / 2, gap / 2, gap / 2, gap / 2)
                     }
+                    isClickable = true
+                    contentDescription = tabTitle(tab)
                     setOnClickListener {
                         dialog.dismiss()
                         switchBrowserTab(i)
                     }
                 }
-
-                // preview: the live thumbnail, or a tinted tile with the site's initial
-                val thumb = tab.thumbnail
-                if (thumb != null && !thumb.isRecycled) {
-                    card.addView(ImageView(this).apply {
-                        scaleType = ImageView.ScaleType.CENTER_CROP
-                        setImageBitmap(thumb)
-                    }, FrameLayout.LayoutParams(MP, MP))
-                } else {
-                    card.addView(FrameLayout(this).apply {
-                        background = GradientDrawable(
-                            GradientDrawable.Orientation.TL_BR,
-                            intArrayOf(tabHue(tab), 0xFF0E1018.toInt())
-                        )
-                        addView(TextView(this@MainActivity).apply {
-                            text = tabInitial(tab)
-                            textSize = 26f
-                            typeface = boldMedium
-                            gravity = Gravity.CENTER
-                            setTextColor(Color.WHITE)
-                            background = Glass.oval(0x2EFFFFFF)
-                        }, FrameLayout.LayoutParams(dp(58), dp(58), Gravity.CENTER).also { it.bottomMargin = dp(26) })
-                    }, FrameLayout.LayoutParams(MP, MP))
-                }
-
-                card.addView(View(this).apply {
-                    background = GradientDrawable(
-                        GradientDrawable.Orientation.TOP_BOTTOM,
-                        intArrayOf(0x0007080D, 0xF207080D.toInt())
-                    )
-                }, FrameLayout.LayoutParams(MP, dp(84), Gravity.BOTTOM))
-
-                val host = tabHost(tab)
-                card.addView(LinearLayout(this).apply {
-                    orientation = LinearLayout.VERTICAL
-                    setPadding(dp(12), 0, dp(12), dp(10))
+                val topRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
                     addView(TextView(this@MainActivity).apply {
-                        text = tabTitle(tab)
-                        textSize = 12.5f
-                        typeface = medium
-                        setTextColor(UiTheme.text)
-                        maxLines = 2
-                        ellipsize = android.text.TextUtils.TruncateAt.END
-                    })
-                    if (host.isNotBlank()) addView(TextView(this@MainActivity).apply {
-                        text = host
-                        textSize = 11f
+                        text = tabInitial(tab)
+                        textSize = 12f
+                        typeface = boldMedium
+                        gravity = Gravity.CENTER
+                        setTextColor(UiTheme.accent)
+                        background = Glass.oval(UiTheme.surfaceHigh)
+                    }, LinearLayout.LayoutParams(dp(28), dp(28)).also { it.marginEnd = dp(8) })
+                    addView(TextView(this@MainActivity).apply {
+                        text = host.ifBlank { "New Tab" }
+                        textSize = 12f
                         setTextColor(UiTheme.dim)
                         maxLines = 1
                         ellipsize = android.text.TextUtils.TruncateAt.END
-                    })
-                }, FrameLayout.LayoutParams(MP, WC, Gravity.BOTTOM))
-
-                card.addView(iconButton(Ic.CLOSE, "Close tab", 12, 30, Color.WHITE) {
-                    closeBrowserTab(i)
-                    refreshCards(searchInput.text.toString().trim())
-                }.also {
-                    it.background = Glass.ripple(this, Glass.oval(0x8C0A0C12.toInt(), 0x33FFFFFF, dp(1)))
-                }, FrameLayout.LayoutParams(dp(30), dp(30), Gravity.TOP or Gravity.END).also { it.setMargins(0, dp(8), dp(8), 0) })
-
-                // border drawn above the content so the thumbnail cannot cover it
-                card.addView(View(this).apply {
-                    background = Glass.solid(
-                        this@MainActivity, 0x00000000, 22,
-                        if (active) UiTheme.accent else 0x24FFFFFF, if (active) 2.5f else 1f
-                    )
-                    isClickable = false
-                }, FrameLayout.LayoutParams(MP, MP))
-
+                    }, LinearLayout.LayoutParams(0, WC, 1f))
+                    addView(iconButton(Ic.CLOSE, "Close tab", 12, 30, UiTheme.iconIdle) {
+                        closeBrowserTab(i)
+                        refreshCards(searchInput.text.toString().trim())
+                    }, LinearLayout.LayoutParams(dp(30), dp(30)))
+                }
+                card.addView(topRow, LinearLayout.LayoutParams(MP, WC))
+                card.addView(TextView(this).apply {
+                    text = tabTitle(tab)
+                    textSize = 13.5f
+                    typeface = medium
+                    setTextColor(UiTheme.text)
+                    maxLines = 2
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                    setPadding(0, dp(8), dp(4), 0)
+                }, LinearLayout.LayoutParams(MP, WC))
+                if (chapter.isNotBlank()) card.addView(TextView(this).apply {
+                    text = chapter
+                    textSize = 12f
+                    setTextColor(UiTheme.dim)
+                    maxLines = 1
+                    setPadding(0, dp(3), 0, 0)
+                }, LinearLayout.LayoutParams(MP, WC))
+                card.addView(View(this), LinearLayout.LayoutParams(1, 0, 1f))
+                if (active) card.addView(TextView(this).apply {
+                    text = "Current"
+                    textSize = 11f
+                    typeface = boldMedium
+                    setTextColor(UiTheme.onAccent)
+                    gravity = Gravity.CENTER
+                    setPadding(dp(10), dp(3), dp(10), dp(3))
+                    background = Glass.accent(this@MainActivity, 10)
+                }, LinearLayout.LayoutParams(WC, WC))
                 grid.addView(card)
-                card.alpha = 0f
-                card.scaleX = 0.93f
-                card.scaleY = 0.93f
-                card.animate().alpha(1f).scaleX(1f).scaleY(1f).setStartDelay((pos * 22L).coerceAtMost(180L)).setDuration(220).start()
             }
         }
 
@@ -5285,12 +5240,21 @@ return t.length>=40?'TXT:'+t:'';
         })
 
         dialog = Sheets.create(this, root, fullScreen = true, bottom = false, dim = 0f)
-        dialog.setOnDismissListener { releaseTabThumbnailsExcept(activeTabIndex) }
-        dialog.setOnShowListener {
-            root.alpha = 0f
-            root.animate().alpha(1f).setDuration(180).start()
-            refreshCards(filter)
+        // Open in the middle area only: the address bar above and the dock below stay visible.
+        dialog.window?.let { w ->
+            val chromeH = if (::chromeTopView.isInitialized) chromeTopView.height else dp(64)
+            val dockH = if (::dockWrapView.isInitialized) dockWrapView.height else dp(98)
+            val avail = resources.displayMetrics.heightPixels - chromeH - dockH
+            if (avail > dp(240)) {
+                w.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, avail)
+                w.setGravity(Gravity.TOP)
+                val lp = w.attributes
+                lp.y = chromeH
+                w.attributes = lp
+            }
         }
+        dialog.setOnDismissListener { releaseTabThumbnailsExcept(activeTabIndex) }
+        dialog.setOnShowListener { refreshCards(filter) }
         dialog.show()
     }
 
@@ -5414,8 +5378,9 @@ return t.length>=40?'TXT:'+t:'';
         modeTransitionPreDraw = null
         modeTransitionFrames = 0
 
+        // The snapshot cover is removed instantly (no fade) once the new layout
+        // has had two real draw frames, so no white WebView frame can show.
         val release = Runnable {
-            modeTransitionCover.animate().cancel()
             modeTransitionCover.setImageDrawable(null)
             modeTransitionCover.visibility = View.GONE
             modeTransitionCover.alpha = 1f
@@ -5424,34 +5389,9 @@ return t.length>=40?'TXT:'+t:'';
             modeTransitionHide = null
             modeTransitionPreDraw = null
         }
-
-        val startFade = Runnable {
-            if (modeTransitionHide !== release || modeTransitionCover.visibility != View.VISIBLE) return@Runnable
-            modeTransitionPreDraw?.let { listener ->
-                try {
-                    if (content.viewTreeObserver.isAlive) {
-                        content.viewTreeObserver.removeOnPreDrawListener(listener)
-                    }
-                } catch (_: Exception) {}
-            }
-            modeTransitionPreDraw = null
-            modeTransitionCover.animate().cancel()
-            modeTransitionCover.alpha = 1f
-            modeTransitionCover.animate()
-                .alpha(0f)
-                .setDuration(150L)
-                .setInterpolator(android.view.animation.DecelerateInterpolator())
-                .withEndAction { release.run() }
-                .start()
-        }
-
         modeTransitionHide = release
-        modeTransitionCover.animate().cancel()
         modeTransitionCover.alpha = 1f
 
-        // Do not fade immediately. The old snapshot stays on top while the
-        // new layout gets at least two real draw frames. This makes the
-        // transition visible even when the WebViews switch in a few ms.
         val preDraw = object : android.view.ViewTreeObserver.OnPreDrawListener {
             override fun onPreDraw(): Boolean {
                 if (modeTransitionHide !== release || modeTransitionCover.visibility != View.VISIBLE) {
@@ -5459,7 +5399,7 @@ return t.length>=40?'TXT:'+t:'';
                 }
                 modeTransitionFrames++
                 if (modeTransitionFrames >= 2) {
-                    handler.post(startFade)
+                    handler.post(release)
                 }
                 return true
             }
@@ -5467,11 +5407,9 @@ return t.length>=40?'TXT:'+t:'';
         modeTransitionPreDraw = preDraw
         content.viewTreeObserver.addOnPreDrawListener(preDraw)
 
-        // Safety fallback in case a WebView does not trigger the expected
-        // pre-draw cycle promptly.
         handler.postDelayed({
             if (modeTransitionHide === release && modeTransitionCover.visibility == View.VISIBLE) {
-                startFade.run()
+                release.run()
             }
         }, 300L)
     }
@@ -5493,14 +5431,12 @@ return t.length>=40?'TXT:'+t:'';
             Mode.SPLIT -> "Split view"
         }
         activeWv = if (m == Mode.CHAT) chatWv else novelWv
-        if (barsHidden && m != Mode.NOVEL) setBarsHidden(false)
         applyLayout()
         if (m != Mode.NOVEL) refreshChatViewport()
         updatePill()
         applyFloatingBars()
         if (keepFrame) {
             modeTransitionCover.bringToFront()
-            progressBox.bringToFront()
             togglePill.bringToFront()
             scheduleModeTransitionRelease()
         }
@@ -5581,7 +5517,6 @@ return t.length>=40?'TXT:'+t:'';
         }
 
         // Keep overlays above both panes, without covering the chatbot's touch area.
-        progressBox.bringToFront()
         togglePill.bringToFront()
     }
 
@@ -5650,7 +5585,6 @@ return t.length>=40?'TXT:'+t:'';
             val first = !modeCapsuleSeeded
             val changed = modeCapsule.setSelectedIndex(idx, !first)
             modeCapsuleSeeded = true
-            // Any mode change (capsule tap, menu row, ...) gets the little scanner animation in the page centre.
             if (changed && !first && ::modeOverlay.isInitialized) modeOverlay.play(idx)
         }
         if (::extractBtn.isInitialized) extractBtn.modeIndex = idx
@@ -5664,10 +5598,11 @@ return t.length>=40?'TXT:'+t:'';
         prefetchChip.visibility = if (show) View.VISIBLE else View.GONE
         val on = Prefs.bool(this, "prefetchNextChapter")
         prefetchChip.text = if (on) "Ahead ON" else "Ahead OFF"
+        prefetchChip.setTextColor(if (on) UiTheme.onAccent else UiTheme.text)
         prefetchChip.background = GradientDrawable().apply {
             cornerRadius = dp(14).toFloat()
-            setColor(if (on) 0xEB2FBF8A.toInt() else 0xD92A2E3F.toInt())
-            setStroke(dp(1), 0x38FFFFFF)
+            setColor(if (on) UiTheme.accent else UiTheme.surface)
+            setStroke(dp(1), UiTheme.strokeSoft)
         }
     }
 
@@ -5733,7 +5668,7 @@ return t.length>=40?'TXT:'+t:'';
             deepSeekLastOcrAtMs = 0L
             scheduleDeepSeekAutoTranslation(novelWv.url.orEmpty())
             scheduleRealtimeAheadPump(0L)
-            toast("⚡ Auto Real-time OCR ON — new visible panels will be read automatically")
+            toast("Auto Real-time OCR ON — new visible panels will be read automatically")
         } else {
             handler.removeCallbacks(deepSeekVisiblePoll)
             deepSeekPollBusy = false
@@ -5754,7 +5689,7 @@ return t.length>=40?'TXT:'+t:'';
             rtAheadHoldFlushRunnable?.let { handler.removeCallbacks(it) }
             rtAheadHoldFlushRunnable = null
             rtAheadHoldSince = 0L
-            toast("⚡ Auto Real-time OCR OFF — manual mode: tap any bubble to read and translate it")
+            toast("Auto Real-time OCR OFF — manual mode: tap any bubble to read and translate it")
         }
         updateProgressUi()
     }
@@ -5911,7 +5846,7 @@ return t.length>=40?'TXT:'+t:'';
                     toast("Scanning OFF — AI real-time mode ON")
                 } else {
                     setReadMode(ReadMode.SCAN)
-                    toast("Scanning mode — tap the bolt to read image chapters with OCR")
+                    toast("Scanning mode — tap Translate to read image chapters with OCR")
                 }
                 sheet?.dismiss()
             }, lp())
@@ -5925,94 +5860,28 @@ return t.length>=40?'TXT:'+t:'';
         sheet?.show()
     }
 
-    // ---- Chrome-style bars: hide while reading, come back with a light pull.
-    // The WebView is resized ONLY while the bars still cover the changing area (so nothing visibly
-    // moves); the slide itself is pure translation, which stays smooth.
+    // ---- Bars are always present: the address bar and the full dock never hide,
+    // float over the page, or slide away. These entry points stay for callers and
+    // simply re-assert the fixed layout.
     private fun setBarsHidden(hide: Boolean) {
-        if (!::dockBar.isInitialized || !::chromeTopView.isInitialized || !::contentHolderView.isInitialized) return
-        if (hide && (barsLockedForToon || (webModeOn() && barsMode() != 2))) return
-        if (hide == barsHidden || barsAnimating) return
-        val topLp = chromeTopView.layoutParams as? LinearLayout.LayoutParams ?: return
-        val botLp = dockWrapView.layoutParams as? LinearLayout.LayoutParams ?: return
-        val ease = android.view.animation.DecelerateInterpolator()
-        val dur = 220L
-        if (hide) {
-            if (mode != Mode.NOVEL || urlBar.hasFocus()) return
-            val topH = chromeTopView.height
-            val botH = dockWrapView.height
-            if (topH <= 0 || botH <= 0) return
-            barsHidden = true
-            barsAnimating = true
-            barTopH = topH
-            barBotH = botH
-            // 1) Bars turn into overlays; the page grows underneath them but is shifted so that it
-            //    stays exactly where it was on screen.
-            topLp.bottomMargin = -topH
-            botLp.topMargin = -botH
-            chromeTopView.layoutParams = topLp
-            dockWrapView.layoutParams = botLp
-            chromeTopView.elevation = dp(16).toFloat()
-            dockWrapView.elevation = dp(16).toFloat()
-            contentHolderView.translationY = topH.toFloat()
-            chromeTopView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
-            dockWrapView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
-            // 2) Only translations from here on.
-            contentHolderView.post {
-                chromeTopView.animate().translationY(-topH.toFloat()).setDuration(dur).setInterpolator(ease).start()
-                contentHolderView.animate().translationY(0f).setDuration(dur).setInterpolator(ease).start()
-                dockWrapView.animate().translationY(botH.toFloat()).setDuration(dur).setInterpolator(ease).withEndAction {
-                    chromeTopView.setLayerType(View.LAYER_TYPE_NONE, null)
-                    dockWrapView.setLayerType(View.LAYER_TYPE_NONE, null)
-                    // The bolt stays reachable: it floats over the page while the bars are away.
-                    (extractBtn.parent as? ViewGroup)?.removeView(extractBtn)
-                    extractBtn.translationY = 0f
-                    floatBoltHost.addView(extractBtn, FrameLayout.LayoutParams(dp(60), dp(60)))
-                    floatBoltHost.alpha = 0f
-                    floatBoltHost.visibility = View.VISIBLE
-                    floatBoltHost.animate().alpha(1f).setDuration(140L).start()
-                    barsAnimating = false
-                }.start()
-            }
-        } else {
-            val topH = barTopH
-            val botH = barBotH
-            if (topH <= 0 || botH <= 0) { barsHidden = false; return }
-            barsHidden = false
-            barsAnimating = true
-            floatBoltHost.animate().cancel()
-            if (extractBtn.parent === floatBoltHost) {
-                floatBoltHost.removeView(extractBtn)
-                extractBtn.translationY = -dp(8).toFloat()   // same lift as the initial build
-                dockBar.addView(extractBtn, 3, extractLp())
-            }
-            floatBoltHost.visibility = View.GONE
-            chromeTopView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
-            dockWrapView.setLayerType(View.LAYER_TYPE_HARDWARE, null)
-            chromeTopView.animate().translationY(0f).setDuration(dur).setInterpolator(ease).start()
-            contentHolderView.animate().translationY(topH.toFloat()).setDuration(dur).setInterpolator(ease).start()
-            dockWrapView.animate().translationY(0f).setDuration(dur).setInterpolator(ease).withEndAction {
-                // 3) Bars are back in place: hand the space back to the layout. The page's top edge is
-                //    already where the layout puts it, so nothing shifts on screen.
-                topLp.bottomMargin = 0
-                botLp.topMargin = 0
-                chromeTopView.layoutParams = topLp
-                dockWrapView.layoutParams = botLp
-                chromeTopView.elevation = 0f
-                dockWrapView.elevation = 0f
-                contentHolderView.translationY = 0f
-                chromeTopView.setLayerType(View.LAYER_TYPE_NONE, null)
-                dockWrapView.setLayerType(View.LAYER_TYPE_NONE, null)
-                barsAnimating = false
-            }.start()
+        barsHidden = false
+        barsAnimating = false
+        if (::floatBoltHost.isInitialized) floatBoltHost.visibility = View.GONE
+        if (::chromeTopView.isInitialized) {
+            chromeTopView.visibility = View.VISIBLE
+            chromeTopView.translationY = 0f
+            chromeTopView.alpha = 1f
         }
+        if (::dockWrapView.isInitialized) {
+            dockWrapView.visibility = View.VISIBLE
+            dockWrapView.translationY = 0f
+            dockWrapView.alpha = 1f
+        }
+        if (::contentHolderView.isInitialized) contentHolderView.translationY = 0f
     }
 
-    /**
-     * Keeps the bars locked in place while a WebToon mode is on, and brings them back if they were
-     * hidden when the mode was switched on. Safe to call at any time (also from the mode switchers).
-     */
-    /** Menu "Bars": 0 Float (over the page), 1 Fixed (own rows, nothing hidden behind them), 2 Auto-hide while scrolling. */
-    private fun barsMode(): Int = (Prefs.get(this, "barsMode", "0").toIntOrNull() ?: 0).coerceIn(0, 2)
+    /** Kept for callers; bars are fixed in every mode. */
+    private fun barsMode(): Int = 1
 
     private val ocrLangCodes = listOf("auto", "en", "ko", "ja", "zh")
 
@@ -6023,8 +5892,8 @@ return t.length>=40?'TXT:'+t:'';
         }
 
     private fun menuRealtimeAutoOcrLabel(): String =
-        if (Prefs.bool(this, "rtAutoOcrEnabled", true)) "✅ ⚡ Auto Real-time OCR"
-        else "⬜ ⚡ Auto Real-time OCR — off (manual tap mode)"
+        if (Prefs.bool(this, "rtAutoOcrEnabled", true)) "✅ Auto Real-time OCR"
+        else "⬜ Auto Real-time OCR — off (manual tap mode)"
 
     private fun menuOcrRescanLabel(): String =
         (if (Prefs.bool(this, "ocrRescan", true)) "✅" else "⬜") + " 🩹 OCR rescan (find missed lines)"
@@ -6102,61 +5971,41 @@ return t.length>=40?'TXT:'+t:'';
     private fun menuOcrDebugLabel(): String =
         (if (Prefs.bool(this, "ocrDebug", false)) "✅" else "⬜") + " 🔬 OCR debug (marked images, private folder)"
 
-    private fun menuBarsLabel(): String =
-        "📐 Bars in Web Mode: " + listOf("Float over page", "Fixed (no overlap)", "Auto-hide on scroll")[barsMode()]
+    private fun menuBarsLabel(): String = "📐 Bars: Fixed (always shown)"
 
     private fun syncToonBars() {
-        barsLockedForToon = webModeOn() && barsMode() != 2
-        if (barsLockedForToon && barsHidden) {
-            if (barsAnimating) handler.postDelayed({ syncToonBars() }, 120L)
-            else setBarsHidden(false)
-        }
+        barsLockedForToon = true
+        setBarsHidden(false)
         applyFloatingBars()
     }
 
-    /** Dark translucent pill used behind the top bar and the dock (readable over any page). */
+    /** Solid neutral pill behind the top bar and the dock. */
     private fun floatingBarBg(radiusDp: Int): GradientDrawable =
-        GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(0xEE232739.toInt(), 0xEE141726.toInt())).apply {
+        GradientDrawable().apply {
+            setColor(UiTheme.sheet)
             cornerRadius = dp(radiusDp).toFloat()
-            setStroke(dp(1), UiTheme.stroke)
+            setStroke(dp(1), UiTheme.strokeSoft)
         }
 
     /**
-     * Web Mode, reader pane: the page fills the whole screen and the top bar / dock float on top of it
-     * (no strip behind them). Everywhere else the bars take their own rows as before. The on-page controls
-     * (chip, "View original", progress) are moved clear of the bars.
+     * Bars keep their own rows in every mode: nothing floats over the page and
+     * nothing is hidden behind a bar. This only clears any stale overlay margins
+     * an older version may have left in the layout params.
      */
     private fun applyFloatingBars() {
         try {
-            if (!::chromeTopView.isInitialized || !::dockWrapView.isInitialized || !::contentHolderView.isInitialized) return
-            if (barsHidden || barsAnimating) return
+            if (!::chromeTopView.isInitialized || !::dockWrapView.isInitialized) return
             val topLp = chromeTopView.layoutParams as? LinearLayout.LayoutParams ?: return
             val botLp = dockWrapView.layoutParams as? LinearLayout.LayoutParams ?: return
-            // Only "Float" overlays the page. "Fixed" keeps the bars in their own rows, "Auto-hide" uses the
-            // Chrome-style slide-away, so a button of the site behind a bar is never permanently covered.
-            val want = webModeOn() && barsMode() == 0 && mode == Mode.NOVEL
-            val topH = if (want) chromeTopView.height else 0
-            val botH = if (want) dockWrapView.height else 0
-            if (want && (topH <= 0 || botH <= 0)) return
-            if (topLp.bottomMargin == -topH && botLp.topMargin == -botH) return
-            topLp.bottomMargin = -topH
-            botLp.topMargin = -botH
-            chromeTopView.layoutParams = topLp
-            dockWrapView.layoutParams = botLp
-            val z = if (want) dp(16).toFloat() else 0f
-            chromeTopView.elevation = z
-            dockWrapView.elevation = z
-            (togglePill.layoutParams as? FrameLayout.LayoutParams)?.let { it.bottomMargin = dp(12) + botH; togglePill.layoutParams = it }
-            (prefetchChip.layoutParams as? FrameLayout.LayoutParams)?.let { it.bottomMargin = dp(12) + botH; prefetchChip.layoutParams = it }
-            // the in-page OCR tools button is positioned by the page itself: tell it how tall the dock is
-            val insetCss = (botH / resources.displayMetrics.density).toInt()
-            WebModeWriter.bottomInsetPx = insetCss
-            novelWv.evaluateJavascript("try{document.documentElement.style.setProperty('--ns-bi','" + insetCss + "px');}catch(e){}", null)
-            reOcrBtn?.let { b -> (b.layoutParams as? FrameLayout.LayoutParams)?.let { it.bottomMargin = dp(134) + botH; b.layoutParams = it } }
-            glossaryFab?.let { b -> (b.layoutParams as? FrameLayout.LayoutParams)?.let { it.bottomMargin = dp(184) + botH; b.layoutParams = it } }
-            activityChip?.let { c -> (c.layoutParams as? FrameLayout.LayoutParams)?.let { it.bottomMargin = dp(14) + botH; c.layoutParams = it } }
-            (progressBox.layoutParams as? FrameLayout.LayoutParams)?.let { it.topMargin = dp(10) + topH; progressBox.layoutParams = it }
-            (scanDot.layoutParams as? FrameLayout.LayoutParams)?.let { it.topMargin = dp(10) + topH; scanDot.layoutParams = it }
+            if (topLp.bottomMargin != 0 || botLp.topMargin != 0) {
+                topLp.bottomMargin = 0
+                botLp.topMargin = 0
+                chromeTopView.layoutParams = topLp
+                dockWrapView.layoutParams = botLp
+            }
+            chromeTopView.elevation = 0f
+            dockWrapView.elevation = 0f
+            WebModeWriter.bottomInsetPx = 0
         } catch (_: Exception) { }
     }
 
@@ -6358,7 +6207,7 @@ return t.length>=40?'TXT:'+t:'';
                 text = "Close"
                 textSize = 15f
                 typeface = boldMedium
-                setTextColor(UiTheme.accentA)
+                setTextColor(UiTheme.accent)
                 setPadding(dp(14), dp(10), dp(14), dp(10))
                 setOnClickListener { dialog.dismiss() }
             })
@@ -6981,6 +6830,7 @@ return t.length>=40?'TXT:'+t:'';
             activePrefetchedTranslationKey = null
         }
         lastChapter = ch
+        if (readyChapter?.let { keyOf(it) == nextKey } == true) readyChapter = null
         if (wtrLabSystem.matches(ch.url) && ch.number.isNotBlank()) wtrWatchSeen = ch.number
         Store.touchBookmark(this, ch)
         updateProgressUi()
@@ -7473,7 +7323,7 @@ return t.length>=40?'TXT:'+t:'';
                 }
                 val pendingHash = pendingNavHash
                 if (pendingHash != null && bodyHash(ch) == pendingHash) {
-                    toast("⏳ The next chapter has not loaded yet. Tap ● again.")
+                    toast("⏳ The next chapter has not loaded yet. Tap Translate again.")
                     return@extractNow
                 }
                 pendingNavHash = null
@@ -7917,7 +7767,7 @@ return t.length>=40?'TXT:'+t:'';
                     waitChange(oldHash, n + 1, token, oldUrl)
                 } else {
                     hideNavLoading()
-                    toast("❌ Next chapter text has not appeared. Tap ● to retry.")
+                    toast("❌ Next chapter text has not appeared. Tap Translate to retry.")
                 }
             }
         }, if (n < 4) 150L else 220L)
@@ -7983,7 +7833,7 @@ return t.length>=40?'TXT:'+t:'';
                     autoCopy = false
                     polling = false
                     hideNavLoading()
-                    toast("❌ Next chapter text was not found. Tap ● to retry.")
+                    toast("❌ Next chapter text was not found. Tap Translate to retry.")
                 }
             }
         }
@@ -8200,7 +8050,7 @@ return t.length>=40?'TXT:'+t:'';
         handler.postDelayed({ attempt(0) }, if (fast) 150L else 500L)
     }
 
-    // Backup: double-tap ⚡ to insert a saved translation without translating again.
+    // Backup: double-tap to insert a saved translation without translating again.
     private fun insertSavedTranslation() {
         val token = navToken
         // Webtoon chapters are image-only: extractNow() reads DOM text and always fails.
@@ -8305,7 +8155,7 @@ return t.length>=40?'TXT:'+t:'';
     }
 
     private fun prefetchOne(ch: Chapter) {
-        // ONLY the menu switch decides. (It used to also run when ⚡ auto was on, so the
+        // ONLY the menu switch decides. (It used to also run when auto was on, so the
         // switch looked like it did nothing.)
         if (!Prefs.bool(this, "prefetchNextChapter")) return
         val parsedCurrent = Uri.parse(ch.url)
@@ -8383,14 +8233,14 @@ return t.length>=40?'TXT:'+t:'';
         }, if (webModeOn()) 10 * 60_000L else 30000L)
     }
 
-    private fun menuPrefetchDepthLabel(): String = "⚡ Prefetch how many chapters ahead: ${prefetchAhead()}"
+    private fun menuPrefetchDepthLabel(): String = "Prefetch how many chapters ahead: ${prefetchAhead()}"
 
     private fun menuRtPromptLabel(): String =
         (if (Prefs.bool(this, "rtSendPrompt", true)) "✅" else "⬜") + " 📝 Send Prompt With Text (scan & real-time)"
 
     private fun menuPrefetchLabel(): String =
         (if (Prefs.bool(this, "prefetchNextChapter")) "✅" else "⬜") +
-            " ⚡ Prefetch next chapter in background"
+            " Prefetch next chapter in background"
 
     /**
      * Dedicated prefetch extractor. Intentionally reads ONLY prefetchWv.
@@ -8478,7 +8328,7 @@ return t.length>=40?'TXT:'+t:'';
         }
     }
 
-    // ================================================================== copy mode (⚡ off)
+    // ================================================================== copy mode (off)
     // Internal paragraph markers: used only during AI translation to keep
     // source paragraph -> translated paragraph alignment stable. They are stripped
     // before saving/copying the final Bengali text.
@@ -8628,7 +8478,7 @@ return t.length>=40?'TXT:'+t:'';
         toast("📋 Copied: $label (${full.length} characters)")
     }
 
-    // ================================================================== auto mode (⚡ on)
+    // ================================================================== auto mode (on)
     private fun autoFlow(ch: Chapter) {        // Every extraction is translated from scratch. Saved translations are
         // never reused. If the same chapter is already being translated
         // (● pressed again), restart it cleanly instead of ignoring the press.
@@ -8759,6 +8609,7 @@ return t.length>=40?'TXT:'+t:'';
             return
         }
         jobMarkers = markerCount
+        jobLinesDone = 0
         val markerInstruction = """
 [Internal paragraph markers]
 Each paragraph starts with a marker such as [001], [002], [003].
@@ -8947,6 +8798,7 @@ Do not invent text. Keep each translation short enough to fit a speech bubble.
                 val baseLen0 = if (firstLen >= 0) firstLen else if (got) effLen else -1
                 val grown = if (baseLen0 >= 0) (effLen - baseLen0).coerceAtLeast(0) else 0
                 val total = jobMarkers
+                if (total > 0) jobLinesDone = found.coerceIn(0, total)
                 val allMarkers = got && total > 0 && found >= total
                 // Marker progress is linear: each translated paragraph advances the bar.
                 // If the model doesn't preserve markers, fall back to output length.
@@ -9037,7 +8889,7 @@ Do not invent text. Keep each translation short enough to fit a speech bubble.
                 when {
                     completed -> finishJob(tok, ch)
                     livePanelBatch && got && !meaningfulReply && !(filledReply && allMarkers) && !streaming && st >= 8 && elapsed >= 12_000L ->
-                        failJob(tok, ch, "The chatbot returned only paragraph markers, not a translation. Tap ⚡ to retry.")
+                        failJob(tok, ch, "The chatbot returned only paragraph markers, not a translation. Tap to retry.")
                     sendFailed && !got -> failJob(tok, ch, "Message could not be sent — all methods failed (check chatbot login/CAPTCHA)")
                     elapsed > 6 * 60_000 -> failJob(tok, ch, "Timed out (6 minutes)")
                     !got && elapsed > 60_000 -> failJob(tok, ch, "The chatbot did not start responding — was the message sent?")
@@ -9173,6 +9025,13 @@ Do not invent text. Keep each translation short enough to fit a speech bubble.
             // Only the exact Chapter object that was sent may receive a live-panel chatbot response.
             val sameTarget = if (webModeOn() && ch.contentSel.isBlank()) shown === ch
                 else shown != null && keyOf(shown) == keyOf(ch)
+            if (!livePanelBatch && prefetchGeneratedKeys.contains(savedKey) && !sameTarget) {
+                readyChapter = ch
+                updateProgressUi()
+            } else if (sameTarget && readyChapter?.let { keyOf(it) == savedKey } == true) {
+                readyChapter = null
+                updateProgressUi()
+            }
             if (shown != null && sameTarget) {
                 applyTranslation(shown, rawTranslation, true)
                 // Real-time page scans translate visible bubbles in sequence; don't prefetch a whole
@@ -9299,7 +9158,7 @@ Do not invent text. Keep each translation short enough to fit a speech bubble.
         updateProgressUi()
         restoreChapterAfterBubbleJob()
         if (tries > 4) {
-            toast("❌ Translation kept failing on every try. Tap ⚡ to send it again.")
+            toast("❌ Translation kept failing on every try. Tap to send it again.")
             return
         }
         for (c in retryList) failedRetryTries.remove(keyOf(c))   // fallback retries have their own limit
@@ -9891,84 +9750,78 @@ Do not invent text. Keep each translation short enough to fit a speech bubble.
         togglePill.text = if (shownTranslated) "View original" else "View translation"
     }
 
-    // ---- translation status card + the ring around the extract button
+    // ---- translation progress line under the address bar (thin, static, one text line)
     private fun updateProgressUi() {
-        // Real-time DeepSeek mode should not keep popping the large progress card over panels.
-        // OCR/translation continues normally; the small scan status dot remains the indicator.
+        if (!::progressBox.isInitialized) return
+        // Real-time mode keeps the small status chip only, as before.
         if (DeepSeekRealtimeTranslation.isEnabled(this)) {
             progressBar.running = false
-            extractBtn.ringProgress = -1
-            if (progressShown || progressBox.visibility == View.VISIBLE) {
-                progressShown = false
-                progressBox.animate().cancel()
-                progressBox.alpha = 0f
-                progressBox.translationY = -dp(10).toFloat()
-                progressBox.visibility = View.GONE
-            }
+            setProgressVisible(false)
             return
         }
         if (webModePct >= 0) {
-            // Web Mode OCR pass for the visible chapter: same bar, same ring, never 100 until the chatbot is done.
-            progressTv.text = webModeStage
-            progressPct.text = if (webModePct > 0) "$webModePct%" else ""
+            // Web Mode OCR pass for the visible chapter.
+            progressTv.text = webModeStage + (if (webModePct > 0) " · $webModePct%" else "")
             progressBar.progress = webModePct
             progressBar.running = true
-            extractBtn.ringProgress = if (webModePct > 0) webModePct else 0
+            progressStopBtn.visibility = View.VISIBLE
+            progressOpenBtn.visibility = View.GONE
             setProgressVisible(true)
-            progressBox.bringToFront()
             return
         }
         val run = running
         if (run == null && queue.isEmpty()) {
-            // keep the finish animation (worm → butterfly) alive until it has played out
-            if (progressBar.progress == 100) progressTv.text = "Translated"
             progressBar.running = false
-            setProgressVisible(false)
-            extractBtn.ringProgress = -1
+            val ready = readyChapter
+            val shown = lastChapter
+            if (ready != null && (shown == null || keyOf(ready) != keyOf(shown))) {
+                progressTv.text = if (ready.number.isNotBlank()) "Chapter ${ready.number} ready" else "Next chapter ready"
+                progressBar.progress = 100
+                progressStopBtn.visibility = View.GONE
+                progressOpenBtn.visibility = View.VISIBLE
+                setProgressVisible(true)
+            } else {
+                setProgressVisible(false)
+            }
             return
         }
         val shown = lastChapter
         val title: String
         var pct = 0
-        if (run != null && shown != null && keyOf(run) == keyOf(shown)) {
-            title = "Translating" + (if (run.number.isNotBlank()) " · Chapter ${run.number}" else "")
+        if (run != null) {
+            // Real chapter number and real marker counts; nothing invented when unknown.
+            val chapterPart = if (run.number.isNotBlank()) " Chapter ${run.number}" else ""
+            val linesPart = if (jobMarkers > 0) " · ${jobLinesDone.coerceIn(0, jobMarkers)}/$jobMarkers lines" else ""
+            title = (if (shown != null && keyOf(run) == keyOf(shown)) "Translating" else "Translating in the background") +
+                chapterPart + linesPart
             pct = progress
         } else if (shown != null && queue.any { keyOf(it) == keyOf(shown) }) {
-            val ahead = (if (run != null) 1 else 0) + queue.indexOfFirst { keyOf(it) == keyOf(shown) }
+            val ahead = queue.indexOfFirst { keyOf(it) == keyOf(shown) }
             title = "Queued · $ahead ahead"
         } else {
             title = "Translating in the background"
             pct = progress
         }
         progressTv.text = title
-        progressPct.text = if (pct > 0) "$pct%" else ""
         progressBar.progress = pct
         progressBar.running = run != null
-        extractBtn.ringProgress = if (pct > 0) pct else 0
+        progressStopBtn.visibility = View.VISIBLE
+        progressOpenBtn.visibility = View.GONE
         setProgressVisible(true)
-        progressBox.bringToFront()
     }
 
     private fun setProgressVisible(v: Boolean) {
-        if (v == progressShown) return
         progressShown = v
-        progressBox.animate().cancel()
-        if (v) {
-            progressBox.alpha = 0f
-            progressBox.translationY = -dp(14).toFloat()
-            progressBox.visibility = View.VISIBLE
-            progressBox.animate().alpha(1f).translationY(0f).setStartDelay(0).setDuration(230).start()
-        } else {
-            progressBox.animate().alpha(0f).translationY(-dp(10).toFloat()).setStartDelay(progressBar.holdMs()).setDuration(190)
-                .withEndAction { if (!progressShown) progressBox.visibility = View.GONE }.start()
-        }
+        progressBox.alpha = 1f
+        progressBox.translationY = 0f
+        progressBox.visibility = if (v) View.VISIBLE else View.GONE
     }
 
     private fun toggleAuto() {
         val on = !Prefs.auto(this)
         Prefs.putBool(this, "noAuto", !on)
         refreshAutoBtn()
-        toast(if (on) "⚡ Background translation enabled — tap ▶ to translate and insert into the site" else "⚡ Copy mode — tap ▶ to copy the chapter")
+        toast(if (on) "Background translation enabled — tap ▶ to translate and insert into the site" else "Copy mode — tap ▶ to copy the chapter")
     }
 
     private fun refreshAutoBtn() {
@@ -10018,7 +9871,7 @@ Do not invent text. Keep each translation short enough to fit a speech bubble.
         setPadding(dp(6), dp(16), dp(6), dp(7))
     }
 
-    /** Folded menu section: title + row count + a chevron that springs open when tapped. */
+    /** Folded menu section: title + row count + chevron; opens instantly. */
     private fun foldHeader(title: String, count: Int, group: View, host: ViewGroup): View {
         val label = sectionLabel(title)
         val badge = TextView(this).apply {
@@ -10040,13 +9893,8 @@ Do not invent text. Keep each translation short enough to fit a speech bubble.
             contentDescription = "$title, $count items"
             setOnClickListener {
                 val opening = group.visibility != View.VISIBLE
-                android.transition.TransitionManager.beginDelayedTransition(host)
                 group.visibility = if (opening) View.VISIBLE else View.GONE
-                chev.animate()
-                    .rotation(if (opening) 90f else 0f)
-                    .setDuration(240L)
-                    .setInterpolator(android.view.animation.OvershootInterpolator(1.6f))
-                    .start()
+                chev.rotation = if (opening) 90f else 0f
             }
             addView(label, LinearLayout.LayoutParams(0, WC, 1f))
             addView(badge, LinearLayout.LayoutParams(WC, WC).also { it.marginEnd = dp(8) })
@@ -10149,7 +9997,8 @@ Do not invent text. Keep each translation short enough to fit a speech bubble.
             labelView.setTextColor(if (active) Color.WHITE else UiTheme.iconIdle)
             box.background = Glass.ripple(
                 this,
-                if (active) GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(0x597B8CFF, 0x47B27CFF)).apply {
+                if (active) GradientDrawable().apply {
+                    setColor(0x338AB4F8)
                     cornerRadius = dp(20).toFloat(); setStroke(dp(1), UiTheme.accent)
                 } else Glass.solid(this, 0x12FFFFFF, 20, UiTheme.strokeSoft),
                 20
@@ -10193,10 +10042,10 @@ Do not invent text. Keep each translation short enough to fit a speech bubble.
         val hidden = setOf(2, 6, 8, 10, 11, 13, 17, 18, 25)
         val icons = mapOf(
             0 to Ic.BOOK, 1 to Ic.CLOCK, 3 to Ic.BOOKMARK, 4 to Ic.BOOKMARK, 5 to Ic.SPARK,
-            7 to Ic.RELOAD, 9 to Ic.MOON, 12 to Ic.SPARK, 14 to Ic.BOLT, 15 to Ic.SHIELD,
+            7 to Ic.RELOAD, 9 to Ic.MOON, 12 to Ic.SPARK, 14 to Ic.TRANSLATE, 15 to Ic.SHIELD,
             16 to Ic.RELOAD, 19 to Ic.BOOK, 20 to Ic.TEXT, 21 to Ic.SLIDERS, 23 to Ic.TEXT, 24 to Ic.LOCK,
-            27 to Ic.SHIELD, 28 to Ic.TEXT, 29 to Ic.SLIDERS, 30 to Ic.BOLT, 31 to Ic.GLOBE, 32 to Ic.SPARK, 33 to Ic.SPARK, 34 to Ic.BOLT, 35 to Ic.SPARK, 36 to Ic.TEXT, 37 to Ic.TEXT, 38 to Ic.TEXT,
-            39 to Ic.RELOAD, 40 to Ic.CLOCK, 41 to Ic.CLOCK, 22 to Ic.SEARCH, 42 to Ic.SEARCH, 43 to Ic.BOLT, 44 to Ic.CLOCK, 45 to Ic.SEARCH, 46 to Ic.SPARK, 47 to Ic.SPARK, 48 to Ic.BOLT, 49 to Ic.RELOAD, 50 to Ic.SEARCH, 51 to Ic.SPARK, 52 to Ic.SEARCH, 53 to Ic.SLIDERS, 54 to Ic.SPARK, 55 to Ic.BOLT, 56 to Ic.SHARE, 57 to Ic.SEARCH, 58 to Ic.SEARCH, 59 to Ic.RELOAD, 60 to Ic.SEARCH, 61 to Ic.BOLT, 62 to Ic.SPARK, 63 to Ic.TEXT
+            27 to Ic.SHIELD, 28 to Ic.TEXT, 29 to Ic.SLIDERS, 30 to Ic.TRANSLATE, 31 to Ic.GLOBE, 32 to Ic.SPARK, 33 to Ic.SPARK, 34 to Ic.TRANSLATE, 35 to Ic.SPARK, 36 to Ic.TEXT, 37 to Ic.TEXT, 38 to Ic.TEXT,
+            39 to Ic.RELOAD, 40 to Ic.CLOCK, 41 to Ic.CLOCK, 22 to Ic.SEARCH, 42 to Ic.SEARCH, 43 to Ic.TRANSLATE, 44 to Ic.CLOCK, 45 to Ic.SEARCH, 46 to Ic.SPARK, 47 to Ic.SPARK, 48 to Ic.TRANSLATE, 49 to Ic.RELOAD, 50 to Ic.SEARCH, 51 to Ic.SPARK, 52 to Ic.SEARCH, 53 to Ic.SLIDERS, 54 to Ic.SPARK, 55 to Ic.TRANSLATE, 56 to Ic.SHARE, 57 to Ic.SEARCH, 58 to Ic.SEARCH, 59 to Ic.RELOAD, 60 to Ic.SEARCH, 61 to Ic.TRANSLATE, 62 to Ic.SPARK, 63 to Ic.TEXT
         )
         // Everyday rows stay open; everything technical lives behind one ADVANCED fold.
         val daily = listOf(
@@ -10383,8 +10232,7 @@ Do not invent text. Keep each translation short enough to fit a speech bubble.
                     toast(menuOcrLangLabel())
                 }
                 49 -> {
-                    Prefs.put(this, "barsMode", ((barsMode() + 1) % 3).toString())
-                    if (barsHidden && !barsAnimating) setBarsHidden(false)
+                    setBarsHidden(false)
                     syncToonBars()
                     refresh(i, menuBarsLabel())
                     toast(menuBarsLabel())
@@ -10433,7 +10281,7 @@ Do not invent text. Keep each translation short enough to fit a speech bubble.
                     Prefs.put(this, "forceLoadImages", if (forceLoadOn()) "0" else "1")
                     applyForceLoadImages()
                     refresh(i, menuForceLoadLabel())
-                    toast(if (forceLoadOn()) "⚡ ON — reload the page for it to take effect" else "Force-load OFF — reload the page")
+                    toast(if (forceLoadOn()) "ON — reload the page for it to take effect" else "Force-load OFF — reload the page")
                 }
                 22 -> { dlg.dismiss(); diagnosePage() }
                 42 -> { dlg.dismiss(); diagnoseScanImages() }
@@ -10504,7 +10352,7 @@ Do not invent text. Keep each translation short enough to fit a speech bubble.
         addTile(tile(Ic.PLUS, "New tab", false) { dlg.dismiss(); newBrowserTab("https://www.google.com/") })
         addTile(tile(Ic.SPARK, "Prompt", false) { dlg.dismiss(); deliver(Prefs.prompt(this), "Prompt") })
         lateinit var styleAuto: (Boolean) -> Unit
-        val autoTile = tile(Ic.BOLT, "Auto", Prefs.auto(this)) {
+        val autoTile = tile(Ic.TRANSLATE, "Auto", Prefs.auto(this)) {
             toggleAuto()
             styleAuto(Prefs.auto(this))
         }
@@ -10554,7 +10402,7 @@ Do not invent text. Keep each translation short enough to fit a speech bubble.
             sheetGroup().apply { addView(sheetRow(Ic.SPARK, "Quick tour", true) { dlg.dismiss(); startTour(manual = true) }.view) },
             LinearLayout.LayoutParams(MP, WC)
         )
-        val scroll = MaxHeightScroll(this, (resources.displayMetrics.heightPixels * 0.86f).toInt()).apply {
+        val scroll = MaxHeightScroll(this, (resources.displayMetrics.heightPixels * 0.74f).toInt()).apply {
             isVerticalScrollBarEnabled = false
             overScrollMode = View.OVER_SCROLL_NEVER
             background = Sheets.sheetBackground(this@MainActivity)
@@ -10989,7 +10837,7 @@ ${rows.take(220).joinToString("\n")}
     }
 
     private fun menuAutoLabel(): String =
-        (if (Prefs.auto(this)) "✅" else "⬜") + " ⚡ Background translation (insert into site)"
+        (if (Prefs.auto(this)) "✅" else "⬜") + " Background translation (insert into site)"
 
     private fun menuDarkLabel(): String =
         "🌙 Dark Mode: " + arrayOf("Off", "Auto", "Force")[darkMode()]
@@ -11247,7 +11095,7 @@ ${rows.take(220).joinToString("\n")}
                 LinearLayout.LayoutParams(MP, dp(1)).also { it.marginStart = dp(16) })
         }
         col.addView(group, LinearLayout.LayoutParams(MP, WC))
-        val scroll = MaxHeightScroll(this, (resources.displayMetrics.heightPixels * 0.82f).toInt()).apply {
+        val scroll = MaxHeightScroll(this, (resources.displayMetrics.heightPixels * 0.74f).toInt()).apply {
             isVerticalScrollBarEnabled = false
             overScrollMode = View.OVER_SCROLL_NEVER
             background = Sheets.sheetBackground(this@MainActivity)
@@ -11488,7 +11336,6 @@ ${rows.take(220).joinToString("\n")}
         runToken++
         navToken++
         handler.removeCallbacksAndMessages(null)
-        pulse?.cancel()
         modeTransitionHide?.let { handler.removeCallbacks(it) }
         modeTransitionPreDraw?.let { listener ->
             try {

@@ -1,19 +1,15 @@
 package com.ashraf.novelstudio
 
-import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.Dialog
 import android.content.Context
 import android.content.res.ColorStateList
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
-import android.graphics.RadialGradient
 import android.graphics.RectF
-import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
@@ -25,31 +21,32 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.Window
 import android.view.WindowManager
-import android.view.animation.DecelerateInterpolator
-import android.view.animation.LinearInterpolator
 import android.widget.ImageView
 import android.widget.ScrollView
-import kotlin.math.cos
-import kotlin.math.sin
 
 /**
- * Novel Studio design system ("Aurora Glass").
- * Everything visual that is shared between screens lives here: colours, vector icons drawn with
- * Canvas (no emoji in the chrome), glass surfaces, the glow progress bar, the extract button
- * with its progress ring, and the bottom-sheet / full-screen dialog helpers.
+ * Novel Studio design system: neutral Material 3 dark surfaces with one restrained
+ * light-blue accent. No gradients, no glow, and no animation anywhere: every state
+ * change is applied immediately.
  */
 object UiTheme {
-    val bg = 0xFF07080D.toInt()
-    val sheet = 0xFF10121B.toInt()
-    val text = 0xFFF4F6FB.toInt()
-    val dim = 0xFF9AA3B8.toInt()
-    val faint = 0xFF6B7488.toInt()
-    val iconIdle = 0xFFC9D0E4.toInt()
-    val accentA = 0xFF7B8CFF.toInt()
-    val accentB = 0xFFB27CFF.toInt()
-    val accent = 0xFF8C9CFF.toInt()
-    val ok = 0xFF4ADE80.toInt()
-    val danger = 0xFFFF6B7A.toInt()
+    // Material 3 dark neutral surfaces.
+    val bg = 0xFF111318.toInt()
+    val sheet = 0xFF1B1E24.toInt()
+    val surface = 0xFF1E2128.toInt()
+    val surfaceHigh = 0xFF262A32.toInt()
+    val text = 0xFFE3E6EB.toInt()
+    val dim = 0xFF9AA0A6.toInt()
+    val faint = 0xFF80868B.toInt()
+    val iconIdle = 0xFFC4C7C5.toInt()
+    // One accent only. accentA/accentB stay as names for existing callers but are
+    // the same solid colour, so nothing can render as a gradient.
+    val accent = 0xFF8AB4F8.toInt()
+    val accentA = accent
+    val accentB = accent
+    val onAccent = 0xFF0B1A33.toInt()
+    val ok = 0xFF81C995.toInt()
+    val danger = 0xFFF28B82.toInt()
     const val stroke = 0x2EFFFFFF
     const val strokeSoft = 0x1AFFFFFF
 }
@@ -61,7 +58,7 @@ internal fun Context.dpf(v: Number): Float = v.toFloat() * resources.displayMetr
 
 enum class Ic {
     BACK, FORWARD, RELOAD, HOME, GRID, DOTS, PLUS, CLOSE, SHARE, SEARCH, BOLT, BOOKMARK, BOOK,
-    CHAT, SPLIT, SPARK, SAVE, STOP, GLOBE, CHECK, LOCK, CLOCK, SLIDERS, MOON, SHIELD, TEXT, CHEVRON
+    CHAT, SPLIT, SPARK, SAVE, STOP, GLOBE, CHECK, LOCK, CLOCK, SLIDERS, MOON, SHIELD, TEXT, CHEVRON, TRANSLATE
 }
 
 /** 24x24 stroke icons, drawn at any size. */
@@ -147,13 +144,17 @@ class IconDrawable(private val ic: Ic, private var color: Int, private val strok
                 canvas.drawCircle(10.5f, 10.5f, 5.5f, stroke)
                 line(canvas, 15f, 15f, 20f, 20f)
             }
-            Ic.BOLT -> {
-                path.reset()
-                path.moveTo(13f, 2.5f); path.lineTo(5f, 13.5f); path.lineTo(11f, 13.5f)
-                path.lineTo(10f, 21.5f); path.lineTo(19f, 10f); path.lineTo(13f, 10f); path.close()
-                canvas.drawPath(path, fill)
-                stroke.strokeWidth = 1.4f
-                canvas.drawPath(path, stroke)
+            Ic.BOLT, Ic.TRANSLATE -> {
+                // Translate glyph: a letter with an arrow to a second script block.
+                fill.typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                fill.textAlign = Paint.Align.LEFT
+                fill.textSize = 11f
+                canvas.drawText("A", 3.5f, 12f, fill)
+                line(canvas, 12.5f, 8f, 19.5f, 8f)
+                poly(canvas, 16.8f, 5.2f, 19.8f, 8f, 16.8f, 10.8f)
+                rect.set(12.5f, 13.5f, 20f, 20f); canvas.drawRoundRect(rect, 2f, 2f, stroke)
+                line(canvas, 14.8f, 16.2f, 17.8f, 16.2f)
+                line(canvas, 14.8f, 18.4f, 16.6f, 18.4f)
             }
             Ic.BOOKMARK -> poly(canvas, 7f, 4f, 17f, 4f, 17f, 20f, 12f, 16f, 7f, 20f, close = true)
             Ic.BOOK -> {
@@ -244,29 +245,29 @@ class IconDrawable(private val ic: Ic, private var color: Int, private val strok
     override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
 }
 
-// ============================================================================ glass surfaces
+// ============================================================================ surfaces
 
 object Glass {
-    /** Frosted capsule: light-on-dark gradient fill with a hairline edge. */
+    /** Solid neutral surface with a hairline edge. */
     fun panel(c: Context, radiusDp: Number, strong: Boolean = false): GradientDrawable =
-        GradientDrawable(
-            GradientDrawable.Orientation.TOP_BOTTOM,
-            intArrayOf(if (strong) 0x3AFFFFFF else 0x2CFFFFFF, if (strong) 0x1CFFFFFF else 0x12FFFFFF)
-        ).apply {
+        GradientDrawable().apply {
             cornerRadius = c.dpf(radiusDp)
-            setStroke(c.dpi(1), UiTheme.stroke)
+            setColor(if (strong) UiTheme.surfaceHigh else UiTheme.surface)
+            setStroke(c.dpi(1), UiTheme.strokeSoft)
         }
 
     fun field(c: Context, radiusDp: Number, focused: Boolean): GradientDrawable =
         GradientDrawable().apply {
             cornerRadius = c.dpf(radiusDp)
-            setColor(if (focused) 0x1FFFFFFF else 0x12FFFFFF)
+            setColor(UiTheme.surface)
             setStroke(c.dpi(if (focused) 1.5f else 1f), if (focused) UiTheme.accent else UiTheme.strokeSoft)
         }
 
+    /** Solid accent fill (the orientation argument is kept for callers; there is no gradient). */
     fun accent(c: Context, radiusDp: Number, orientation: GradientDrawable.Orientation = GradientDrawable.Orientation.LEFT_RIGHT): GradientDrawable =
-        GradientDrawable(orientation, intArrayOf(UiTheme.accentA, UiTheme.accentB)).apply {
+        GradientDrawable().apply {
             cornerRadius = c.dpf(radiusDp)
+            setColor(UiTheme.accent)
         }
 
     fun solid(c: Context, color: Int, radiusDp: Number, strokeColor: Int = 0, strokeDp: Number = 1): GradientDrawable =
@@ -289,11 +290,12 @@ object Glass {
             setColor(Color.WHITE)
             if (radiusDp == null) shape = GradientDrawable.OVAL else cornerRadius = c.dpf(radiusDp)
         }
-        return RippleDrawable(ColorStateList.valueOf(0x40FFFFFF), content, mask)
+        return RippleDrawable(ColorStateList.valueOf(0x33FFFFFF), content, mask)
     }
 }
 
 /** Square icon button with a round ripple. */
+ with a round ripple. */
 internal fun Context.iconButton(ic: Ic, desc: String, sizeDp: Int = 22, boxDp: Int = 44, color: Int = UiTheme.iconIdle, onClick: () -> Unit): ImageView =
     ImageView(this).apply {
         setImageDrawable(IconDrawable(ic, color))
@@ -307,155 +309,76 @@ internal fun Context.iconButton(ic: Ic, desc: String, sizeDp: Int = 22, boxDp: I
         setOnClickListener { onClick() }
     }
 
-// ============================================================================ glow progress bar
+// ============================================================================ progress line
 
+/** Thin static progress line: solid accent fill, set immediately, never animated. */
 class GlowBar(ctx: Context) : View(ctx) {
-    private val track = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x24FFFFFF }
-    private val fillP = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val shine = Paint(Paint.ANTI_ALIAS_FLAG)
-    private var shown = 0f
+    private val track = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x33FFFFFF }
+    private val fillP = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = UiTheme.accent }
     private var target = 0
-    private var phase = 0f
-    private var move: ValueAnimator? = null
-    private val shimmer = ValueAnimator.ofFloat(0f, 1f).apply {
-        duration = 1500
-        repeatCount = ValueAnimator.INFINITE
-        interpolator = LinearInterpolator()
-        addUpdateListener { phase = it.animatedValue as Float; invalidate() }
-    }
 
-    /** 0..100, animated. */
+    /** 0..100, applied at once. */
     var progress: Int
         get() = target
         set(v) {
             val t = v.coerceIn(0, 100)
             if (t == target) return
             target = t
-            move?.cancel()
-            move = ValueAnimator.ofFloat(shown, t.toFloat()).apply {
-                duration = 420
-                interpolator = DecelerateInterpolator()
-                addUpdateListener { shown = it.animatedValue as Float; invalidate() }
-                start()
-            }
+            invalidate()
         }
-
-    override fun onVisibilityChanged(changedView: View, visibility: Int) {
-        super.onVisibilityChanged(changedView, visibility)
-        if (visibility == VISIBLE && isAttachedToWindow) { if (!shimmer.isStarted) shimmer.start() } else shimmer.cancel()
-    }
-
-    override fun onAttachedToWindow() {
-        super.onAttachedToWindow()
-        if (visibility == VISIBLE && !shimmer.isStarted) shimmer.start()
-    }
-
-    override fun onDetachedFromWindow() {
-        shimmer.cancel()
-        move?.cancel()
-        super.onDetachedFromWindow()
-    }
 
     override fun onDraw(c: Canvas) {
         val w = width.toFloat()
         val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
         val r = h / 2f
         c.drawRoundRect(0f, 0f, w, h, r, r, track)
-        val fw = maxOf(w * shown / 100f, if (shown > 0f) h else 0f)
-        if (fw <= 0f) return
-        fillP.shader = LinearGradient(0f, 0f, maxOf(fw, 1f), 0f, UiTheme.accentA, UiTheme.accentB, Shader.TileMode.CLAMP)
-        c.drawRoundRect(0f, 0f, fw, h, r, r, fillP)
-        val bw = w * 0.30f
-        val x = -bw + (fw + bw) * phase
-        shine.shader = LinearGradient(x, 0f, x + bw, 0f, intArrayOf(0x00FFFFFF, 0x70FFFFFF, 0x00FFFFFF), null, Shader.TileMode.CLAMP)
-        val save = c.save()
-        c.clipRect(0f, 0f, fw, h)
-        c.drawRoundRect(x, 0f, x + bw, h, r, r, shine)
-        c.restoreToCount(save)
+        val fw = w * target / 100f
+        if (fw > 0f) c.drawRoundRect(0f, 0f, maxOf(fw, h), h, r, r, fillP)
     }
 }
 
 // ============================================================================ extract button
 
-/** The big centre button of the dock: a raised bubble, gradient disc + bolt, ringed by 24 ticks that show progress / activity. */
+/**
+ * The centre Translate button of the dock: a solid accent rounded square with a
+ * translate glyph. Same slot and centre as before; tap / double-tap / long-press
+ * handling lives in MainActivity and is unchanged. The small dot is a static
+ * status light (green/grey for auto on/off, or the current stage colour).
+ */
 class ExtractButton(ctx: Context) : View(ctx) {
-    /** -1 = no ring, 0 = busy (spinning), 1..100 = determinate */
+    /** Kept for callers; progress is shown by the thin line under the address bar, not a ring. */
     var ringProgress: Int = -1
-        set(v) { field = v; invalidate() }
     var autoOn: Boolean = true
         set(v) { field = v; invalidate() }
 
     private val dens = ctx.resources.displayMetrics.density
-    private val glow = Paint(Paint.ANTI_ALIAS_FLAG)
     private val disc = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val ringBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 3f * dens; color = 0x2EFFFFFF }
-    private val ringFg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE; strokeWidth = 3f * dens; strokeCap = Paint.Cap.ROUND; color = Color.WHITE
-    }
     private val badge = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val bolt = IconDrawable(Ic.BOLT, Color.WHITE)
-    private val oval = RectF()
-    private var rot = 0f
+    private val badgeRing = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = UiTheme.bg }
+    private val glyph = IconDrawable(Ic.TRANSLATE, UiTheme.onAccent, 2.1f)
+    private val rect = RectF()
 
-    /** 0 = Novel, 1 = Scan, 2 = Live. Tints the disc and the idle ticks (see [ModeUi]). */
+    /** 0 = Novel, 1 = Scan, 2 = Live. Kept for callers; the button keeps one accent in every mode. */
     var modeIndex: Int = 0
-        set(v) { if (field != v) { field = v; invalidate() } }
 
-    private val tick = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND }
-    private val bubble = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val bubbleStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; color = UiTheme.stroke }
-
-    // The little badge is also the live activity light. MainActivity feeds it real task state.
-    // A solid green/grey dot means idle; active OCR/translation stages pulse in their own colours.
     private var activityIndicatorColor: Int? = null
-    private var activityIndicatorBlinking = false
-    private var activityIndicatorAlpha = 1f
     private var activityIndicatorLabel = ""
-    private val activityIndicatorPulse = ValueAnimator.ofFloat(1f, 0.18f).apply {
-        duration = 520L
-        repeatMode = ValueAnimator.REVERSE
-        repeatCount = ValueAnimator.INFINITE
-        interpolator = DecelerateInterpolator()
-        addUpdateListener {
-            activityIndicatorAlpha = it.animatedValue as Float
-            invalidate()
-        }
-    }
 
-    private val spin = ValueAnimator.ofFloat(0f, 360f).apply {
-        duration = 1000
-        repeatCount = ValueAnimator.INFINITE
-        interpolator = LinearInterpolator()
-        addUpdateListener { rot = it.animatedValue as Float; invalidate() }
-    }
-
-    /** Set the live status of the small badge without changing the bolt or progress ring. */
+    /** Static status dot; [blinking] is accepted for callers and deliberately ignored. */
     fun setActivityIndicator(color: Int, blinking: Boolean, label: String) {
-        val changed = activityIndicatorColor != color ||
-            activityIndicatorBlinking != blinking ||
-            activityIndicatorLabel != label
-        activityIndicatorColor = color
-        activityIndicatorBlinking = blinking
-        activityIndicatorLabel = label
-        if (changed) {
-            contentDescription = "Extract chapter. $label"
+        if (activityIndicatorColor != color || activityIndicatorLabel != label) {
+            activityIndicatorColor = color
+            activityIndicatorLabel = label
+            contentDescription = "Translate. $label"
             invalidate()
-        }
-        if (blinking) {
-            if (!activityIndicatorPulse.isStarted) activityIndicatorPulse.start()
-        } else {
-            if (activityIndicatorPulse.isStarted) activityIndicatorPulse.cancel()
-            if (activityIndicatorAlpha != 1f) {
-                activityIndicatorAlpha = 1f
-                invalidate()
-            }
         }
     }
 
     init {
         isClickable = true
         isFocusable = true
-        contentDescription = "Extract chapter"
+        contentDescription = "Translate"
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
@@ -465,92 +388,35 @@ class ExtractButton(ctx: Context) : View(ctx) {
 
     override fun setPressed(pressed: Boolean) {
         super.setPressed(pressed)
-        animate().scaleX(if (pressed) 0.92f else 1f).scaleY(if (pressed) 0.92f else 1f).setDuration(110).start()
-    }
-
-    override fun onDetachedFromWindow() {
-        spin.cancel()
-        activityIndicatorPulse.cancel()
-        activityIndicatorAlpha = 1f
-        super.onDetachedFromWindow()
-    }
-
-    override fun onAttachedToWindow() {
-        super.onAttachedToWindow()
-        if (activityIndicatorBlinking && !activityIndicatorPulse.isStarted) activityIndicatorPulse.start()
+        invalidate() // pressed shade applies instantly; no scale animation
     }
 
     override fun onDraw(c: Canvas) {
-        // The ring "comet" runs while a job is busy (ringProgress == 0) or the activity light is blinking.
-        val comet = ringProgress == 0 || (ringProgress < 0 && activityIndicatorBlinking)
-        if (comet && !spin.isStarted) spin.start()
-        if (!comet && spin.isStarted) spin.cancel()
-
         val cx = width / 2f
         val cy = height / 2f
-        val r = minOf(width, height) / 2f
-        val mStart = ModeUi.start(modeIndex)
-        val mEnd = ModeUi.end(modeIndex)
-
-        glow.shader = RadialGradient(cx, cy, r, intArrayOf(ModeUi.withAlpha(mStart, 0x44), ModeUi.withAlpha(mStart, 0)), floatArrayOf(0.55f, 1f), Shader.TileMode.CLAMP)
-        c.drawCircle(cx, cy, r, glow)
-
-        // the bubble the button sits in
-        val bubR = r - 2f * dens
-        bubble.color = UiTheme.sheet
-        c.drawCircle(cx, cy, bubR, bubble)
-        bubbleStroke.strokeWidth = 1f * dens
-        c.drawCircle(cx, cy, bubR, bubbleStroke)
-
-        // 24 ticks: idle = dim, comet = busy, filled up to N% = determinate progress
-        val n = 24
-        val tOuter = bubR - 3.5f * dens
-        val tInner = tOuter - 5f * dens
-        tick.strokeWidth = 2.4f * dens
-        val active = ringProgress >= 0 || activityIndicatorBlinking
-        val tickColor = if (active) (activityIndicatorColor ?: mStart) else mStart
-        val head = ((rot / 360f) * n).toInt() % n
-        val litCount = if (ringProgress > 0) (n * ringProgress / 100f).toInt() else -1
-        for (i in 0 until n) {
-            var a = 0.22f
-            if (comet) {
-                val behind = (head - i + n) % n
-                if (behind < 6) a = 1f - behind * 0.15f
-            } else if (litCount >= 0 && i < litCount) {
-                a = 1f
-            }
-            tick.color = ModeUi.withAlpha(tickColor, (a * 255f).toInt())
-            val ang = Math.toRadians(i * 360.0 / n - 90.0)
-            val ca = cos(ang).toFloat()
-            val sa = sin(ang).toFloat()
-            c.drawLine(cx + ca * tInner, cy + sa * tInner, cx + ca * tOuter, cy + sa * tOuter, tick)
-        }
-
-        // gradient disc + bolt
-        val br = tInner - 4f * dens
-        disc.shader = LinearGradient(cx - br, cy - br, cx + br, cy + br, mStart, mEnd, Shader.TileMode.CLAMP)
-        c.drawCircle(cx, cy, br, disc)
-        val s = (br * 1.05f).toInt()
-        bolt.setBounds((cx - s / 2f).toInt(), (cy - s / 2f).toInt(), (cx + s / 2f).toInt(), (cy + s / 2f).toInt())
-        bolt.draw(c)
-
-        // activity light, sitting on the bubble's top-right edge
-        val bx = cx + (bubR - 1f * dens) * 0.707f
-        val by = cy - (bubR - 1f * dens) * 0.707f
-        badge.alpha = 255
-        badge.color = UiTheme.bg
-        c.drawCircle(bx, by, 6.5f * dens, badge)
+        val half = 28f * dens
+        rect.set(cx - half, cy - half, cx + half, cy + half)
+        disc.color = if (isPressed) 0xFF6EA3F0.toInt() else UiTheme.accent
+        c.drawRoundRect(rect, 18f * dens, 18f * dens, disc)
+        val s = (30f * dens).toInt()
+        glyph.setBounds((cx - s / 2f).toInt(), (cy - s / 2f).toInt(), (cx + s / 2f).toInt(), (cy + s / 2f).toInt())
+        glyph.draw(c)
+        // static status dot on the top-right corner
+        val bx = cx + half - 2f * dens
+        val by = cy - half + 2f * dens
+        c.drawCircle(bx, by, 6f * dens, badgeRing)
         badge.color = activityIndicatorColor ?: if (autoOn) UiTheme.ok else UiTheme.faint
-        badge.alpha = (255f * if (activityIndicatorBlinking) activityIndicatorAlpha else 1f).toInt().coerceIn(0, 255)
-        c.drawCircle(bx, by, 4.5f * dens, badge)
-        badge.alpha = 255
+        c.drawCircle(bx, by, 4f * dens, badge)
     }
 }
 
 // ============================================================================ dialogs / sheets
 
 object Sheets {
-    /** A borderless dialog hosting [content]; bottom-anchored, translucent, blurs the app behind it on Android 12+. */
+    /**
+     * A borderless dialog hosting [content]. Bottom sheets are lifted by the dock
+     * height so the dock stays visible and usable underneath; nothing slides or fades.
+     */
     fun create(activity: Activity, content: View, fullScreen: Boolean = false, bottom: Boolean = true, dim: Float = 0.5f): Dialog {
         val d = Dialog(activity)
         d.requestWindowFeature(Window.FEATURE_NO_TITLE)
@@ -563,38 +429,30 @@ object Sheets {
             w.setGravity(if (bottom) Gravity.BOTTOM else Gravity.CENTER)
             w.setDimAmount(dim)
             w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
-            if (Build.VERSION.SDK_INT >= 31) {
-                try {
-                    if (activity.windowManager.isCrossWindowBlurEnabled) {
-                        w.addFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
-                        val lp = w.attributes
-                        lp.blurBehindRadius = 28
-                        w.attributes = lp
-                    }
-                } catch (_: Throwable) {}
+            try { w.setWindowAnimations(0) } catch (_: Throwable) {}
+            if (bottom && !fullScreen) {
+                // Dock height: 68dp bar + 18dp top padding + 12dp bottom padding.
+                val lp = w.attributes
+                lp.y = activity.dpi(98)
+                w.attributes = lp
             }
         }
-        d.setOnShowListener { slideUp(content) }
         return d
     }
 
+    /** Kept for callers: sheets appear immediately, with no slide. */
     fun slideUp(v: View) {
-        v.alpha = 0f
-        v.post {
-            v.translationY = v.height * 0.3f
-            v.animate().translationY(0f).alpha(1f).setDuration(260).setInterpolator(DecelerateInterpolator()).start()
-        }
+        v.alpha = 1f
+        v.translationY = 0f
     }
 
-    /** Rounded top-corner glass background for sheets. */
-    fun sheetBackground(c: Context, topRadiusDp: Number = 30): GradientDrawable {
+    /** Solid rounded top-corner background for sheets. */
+    fun sheetBackground(c: Context, topRadiusDp: Number = 24): GradientDrawable {
         val r = c.dpf(topRadiusDp)
-        return GradientDrawable(
-            GradientDrawable.Orientation.TOP_BOTTOM,
-            intArrayOf(0xF5202332.toInt(), 0xF710121B.toInt())
-        ).apply {
+        return GradientDrawable().apply {
+            setColor(UiTheme.sheet)
             cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
-            setStroke(c.dpi(1), 0x24FFFFFF)
+            setStroke(c.dpi(1), UiTheme.strokeSoft)
         }
     }
 }

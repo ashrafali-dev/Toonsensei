@@ -15,10 +15,8 @@ import android.text.TextUtils
 import android.text.TextWatcher
 import android.util.LruCache
 import android.view.Gravity
-import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
-import android.view.animation.DecelerateInterpolator
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
@@ -124,12 +122,7 @@ class HomeView(private val ctx: Context) : FrameLayout(ctx) {
     private val searchIcon = ImageView(ctx)
     private var iconIsUrl = false
     private var token = 0
-    private var riseIndex = 0
 
-    private val palette = intArrayOf(
-        0xFF7F77DD.toInt(), 0xFF1D9E75.toInt(), 0xFFD4537E.toInt(), 0xFFBA7517.toInt(),
-        0xFF378ADD.toInt(), 0xFF639922.toInt(), 0xFFD85A30.toInt(), 0xFF534AB7.toInt()
-    )
 
     init {
         isClickable = true
@@ -199,10 +192,11 @@ class HomeView(private val ctx: Context) : FrameLayout(ctx) {
             })
         }
         val go = ImageView(ctx).apply {
-            setImageDrawable(IconDrawable(Ic.FORWARD, Color.WHITE))
+            setImageDrawable(IconDrawable(Ic.FORWARD, UiTheme.onAccent))
             setPadding(ctx.dpi(11), ctx.dpi(11), ctx.dpi(11), ctx.dpi(11))
-            background = GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(UiTheme.accentA, UiTheme.accentB)).apply {
+            background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
+                setColor(UiTheme.accent)
             }
             isClickable = true
             contentDescription = "Go"
@@ -222,8 +216,6 @@ class HomeView(private val ctx: Context) : FrameLayout(ctx) {
 
     // ---------------------------------------------------------------- helpers
 
-    private fun colorFor(s: String): Int = palette[Math.abs(s.hashCode() % palette.size)]
-
     private fun hostOf(url: String): String? = try {
         Uri.parse(url).host?.removePrefix("www.")
     } catch (_: Exception) {
@@ -242,29 +234,12 @@ class HomeView(private val ctx: Context) : FrameLayout(ctx) {
         }
     }
 
-    private fun <T : View> rise(v: T): T {
-        v.alpha = 0f
-        v.translationY = ctx.dpf(12)
-        v.animate()
-            .alpha(1f)
-            .translationY(0f)
-            .setStartDelay(riseIndex++ * 55L)
-            .setDuration(380L)
-            .setInterpolator(DecelerateInterpolator())
-            .start()
-        return v
-    }
+    /** Rows appear immediately; no entrance animation. */
+    private fun <T : View> rise(v: T): T = v
 
     private fun pressable(v: View, onClick: () -> Unit) {
         v.isClickable = true
         v.setOnClickListener { onClick() }
-        v.setOnTouchListener { view, e ->
-            when (e.actionMasked) {
-                MotionEvent.ACTION_DOWN -> view.animate().scaleX(0.96f).scaleY(0.96f).setDuration(90L).start()
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> view.animate().scaleX(1f).scaleY(1f).setDuration(140L).start()
-            }
-            false
-        }
     }
 
     private fun label(t: String): TextView = TextView(ctx).apply {
@@ -280,14 +255,13 @@ class HomeView(private val ctx: Context) : FrameLayout(ctx) {
     private fun siteIcon(site: HomeSite, sizeDp: Int, radiusDp: Int, textSp: Float): View {
         val size = ctx.dpi(sizeDp)
         val frame = FrameLayout(ctx)
-        val base = colorFor(site.name)
-        frame.background = GradientDrawable(
-            GradientDrawable.Orientation.TL_BR,
-            intArrayOf(base, ModeUi.lerp(base, Color.BLACK, 0.3f))
-        ).apply { cornerRadius = ctx.dpf(radiusDp) }
+        frame.background = GradientDrawable().apply {
+            setColor(UiTheme.surfaceHigh)
+            cornerRadius = ctx.dpf(radiusDp)
+        }
         val letter = TextView(ctx).apply {
             text = site.name.take(1).uppercase()
-            setTextColor(Color.WHITE)
+            setTextColor(UiTheme.accent)
             textSize = textSp
             typeface = bold
             gravity = Gravity.CENTER
@@ -430,17 +404,16 @@ class HomeView(private val ctx: Context) : FrameLayout(ctx) {
     }
 
     private fun cover(title: String, wDp: Int, hDp: Int, radiusDp: Int, textSp: Float): View {
-        val base = colorFor(title)
         return TextView(ctx).apply {
             text = title.trim().take(1).uppercase()
             textSize = textSp
             typeface = bold
-            setTextColor(Color.WHITE)
+            setTextColor(UiTheme.accent)
             gravity = Gravity.CENTER
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TL_BR,
-                intArrayOf(base, ModeUi.lerp(base, Color.BLACK, 0.3f))
-            ).apply { cornerRadius = ctx.dpf(radiusDp) }
+            background = GradientDrawable().apply {
+                setColor(UiTheme.surfaceHigh)
+                cornerRadius = ctx.dpf(radiusDp)
+            }
             layoutParams = LinearLayout.LayoutParams(ctx.dpi(wDp), ctx.dpi(hDp))
         }
     }
@@ -472,15 +445,14 @@ class HomeView(private val ctx: Context) : FrameLayout(ctx) {
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
-        val base = colorFor(r.title)
         val btn = TextView(ctx).apply {
             text = "Continue  \u203A"
             textSize = 13f
             typeface = bold
-            setTextColor(Color.WHITE)
+            setTextColor(UiTheme.onAccent)
             setPadding(ctx.dpi(14), ctx.dpi(7), ctx.dpi(14), ctx.dpi(7))
             background = GradientDrawable().apply {
-                setColor(base)
+                setColor(UiTheme.accent)
                 cornerRadius = ctx.dpf(18)
             }
         }
@@ -545,9 +517,9 @@ class HomeView(private val ctx: Context) : FrameLayout(ctx) {
             textSize = 15f
             typeface = bold
             gravity = Gravity.CENTER
-            setTextColor(if (primary) Color.WHITE else UiTheme.text)
+            setTextColor(if (primary) UiTheme.onAccent else UiTheme.text)
             background = if (primary)
-                GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(UiTheme.accentA, UiTheme.accentB)).apply { cornerRadius = ctx.dpf(22) }
+                GradientDrawable().apply { setColor(UiTheme.accent); cornerRadius = ctx.dpf(22) }
             else Glass.solid(ctx, UiTheme.sheet, 22, UiTheme.stroke)
         }
         pressable(t) { onHub(part) }
@@ -565,7 +537,6 @@ class HomeView(private val ctx: Context) : FrameLayout(ctx) {
 
     fun render(recents: List<HomeRecent>, novelSites: List<HomeSite>, comicSites: List<HomeSite>) {
         token++
-        riseIndex = 0
         content.removeAllViews()
         content.addView(header(), LinearLayout.LayoutParams(mp, wc))
         content.addView(hubBar(), LinearLayout.LayoutParams(mp, wc))

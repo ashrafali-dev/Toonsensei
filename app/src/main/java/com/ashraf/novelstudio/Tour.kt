@@ -1,6 +1,5 @@
 package com.ashraf.novelstudio
 
-import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
@@ -19,7 +18,7 @@ import android.widget.TextView
 import kotlin.math.min
 
 /**
- * First-run guided tour: the screen is dimmed, one control at a time is lit up with a pulsing ring,
+ * First-run guided tour: the screen is dimmed, one control at a time is lit up with a static accent ring,
  * and a small card explains it in plain English. Next / Skip tour. It blocks touches while it is open.
  */
 class TourOverlay(private val ctx: Context) : FrameLayout(ctx) {
@@ -40,14 +39,6 @@ class TourOverlay(private val ctx: Context) : FrameLayout(ctx) {
     }
     private val hole = RectF()
     private val tmp = RectF()
-    private var holeAnim: ValueAnimator? = null
-    private var pulse = 0f
-    private val pulseAnim = ValueAnimator.ofFloat(0f, 1f).apply {
-        duration = 1000L
-        repeatCount = ValueAnimator.INFINITE
-        repeatMode = ValueAnimator.REVERSE
-        addUpdateListener { pulse = it.animatedValue as Float; invalidate() }
-    }
 
     private val titleTv = TextView(ctx)
     private val bodyTv = TextView(ctx)
@@ -89,9 +80,10 @@ class TourOverlay(private val ctx: Context) : FrameLayout(ctx) {
         nextBtn.apply {
             textSize = 14f
             typeface = bold
-            setTextColor(Color.WHITE)
+            setTextColor(UiTheme.onAccent)
             setPadding(ctx.dpi(20), ctx.dpi(9), ctx.dpi(20), ctx.dpi(9))
-            background = GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(UiTheme.accentA, UiTheme.accentB)).apply {
+            background = GradientDrawable().apply {
+                setColor(UiTheme.accent)
                 cornerRadius = ctx.dpf(20)
             }
             isClickable = true
@@ -137,21 +129,18 @@ class TourOverlay(private val ctx: Context) : FrameLayout(ctx) {
         index = 0
         hole.setEmpty()
         visibility = VISIBLE
-        if (!pulseAnim.isStarted) pulseAnim.start()
         // wait one frame so width/height and the targets' positions are known
         post { show(0, animate = false) }
     }
 
     fun finish() {
         if (visibility != VISIBLE) return
-        holeAnim?.cancel()
-        pulseAnim.cancel()
         visibility = GONE
         onDone()
     }
 
     private fun next() {
-        if (index >= steps.lastIndex) finish() else show(index + 1, animate = true)
+        if (index >= steps.lastIndex) finish() else show(index + 1, animate = false)
     }
 
     private fun show(i: Int, animate: Boolean) {
@@ -166,27 +155,8 @@ class TourOverlay(private val ctx: Context) : FrameLayout(ctx) {
         val pad = 6f * dens
         val to = if (target == null) RectF() else RectF(target.left - pad, target.top - pad, target.right + pad, target.bottom + pad)
 
-        holeAnim?.cancel()
-        if (!animate || hole.isEmpty || to.isEmpty) {
-            hole.set(to)
-            invalidate()
-        } else {
-            val from = RectF(hole)
-            holeAnim = ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 320L
-                addUpdateListener {
-                    val f = it.animatedValue as Float
-                    hole.set(
-                        from.left + (to.left - from.left) * f,
-                        from.top + (to.top - from.top) * f,
-                        from.right + (to.right - from.right) * f,
-                        from.bottom + (to.bottom - from.bottom) * f
-                    )
-                    invalidate()
-                }
-                start()
-            }
-        }
+        hole.set(to)
+        invalidate()
 
         // card above the spotlight when the control is in the lower half (the dock), below it otherwise
         val lp = card.layoutParams as FrameLayout.LayoutParams
@@ -202,9 +172,8 @@ class TourOverlay(private val ctx: Context) : FrameLayout(ctx) {
             lp.bottomMargin = (height - to.top + ctx.dpf(18)).toInt()
         }
         card.layoutParams = lp
-        card.alpha = 0f
-        card.translationY = if (below) -ctx.dpf(10) else ctx.dpf(10)
-        card.animate().alpha(1f).translationY(0f).setDuration(260L).start()
+        card.alpha = 1f
+        card.translationY = 0f
     }
 
     override fun onDraw(c: Canvas) {
@@ -219,16 +188,12 @@ class TourOverlay(private val ctx: Context) : FrameLayout(ctx) {
         c.restoreToCount(layer)
         if (!hole.isEmpty) {
             val r = min(hole.width(), hole.height()) / 2f
-            val grow = 2f * dens * pulse
-            tmp.set(hole.left - grow, hole.top - grow, hole.right + grow, hole.bottom + grow)
-            ring.color = ModeUi.withAlpha(Color.WHITE, (110 + 130 * (1f - pulse)).toInt())
-            c.drawRoundRect(tmp, r + grow, r + grow, ring)
+            ring.color = UiTheme.accent
+            c.drawRoundRect(hole, r, r, ring)
         }
     }
 
     override fun onDetachedFromWindow() {
-        holeAnim?.cancel()
-        pulseAnim.cancel()
         super.onDetachedFromWindow()
     }
 }

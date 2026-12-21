@@ -28,10 +28,10 @@ class ReaderActivity : Activity() {
     private lateinit var readBar: ProgressBar
 
     // themes: 0 dark, 1 sepia, 2 white
-    private val bg = intArrayOf(0xFF07080D.toInt(), 0xFFF4ECD8.toInt(), 0xFFFFFFFF.toInt())
+    private val bg = intArrayOf(0xFF111318.toInt(), 0xFFF4ECD8.toInt(), 0xFFFFFFFF.toInt())
     private val fg = intArrayOf(0xFFDDDDDD.toInt(), 0xFF3B2F1E.toInt(), 0xFF111111.toInt())
     private val dim = intArrayOf(0xFF8B93A7.toInt(), 0xFF8A7B5C.toInt(), 0xFF777777.toInt())
-    private val card = intArrayOf(0xFF14181F.toInt(), 0x33FFFFFF, 0x11000000)
+    private val card = intArrayOf(0xFF1E2128.toInt(), 0x33FFFFFF, 0x11000000)
     private val pill = intArrayOf(0xF21E232E.toInt(), 0xE63B2F1E.toInt(), 0xE6111111.toInt())
     private val accent = UiTheme.accent
     private var novel = ""
@@ -155,7 +155,7 @@ class ReaderActivity : Activity() {
         titleTv.setTextColor(fg[theme])
         header.setBackgroundColor(card[theme])
         countTv.setTextColor(if (theme == 0) accent else fg[theme])
-        countTv.background = pillBg(if (theme == 0) 0xFF1E232E.toInt() else 0x22000000, 14)
+        countTv.background = pillBg(if (theme == 0) 0xFF262A32.toInt() else 0x22000000, 14)
         capsule.background = pillBg(pill[theme], 25)
         for (i in 0 until capsule.childCount) {
             val b = capsule.getChildAt(i) as TextView
