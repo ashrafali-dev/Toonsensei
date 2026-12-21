@@ -11282,7 +11282,7 @@ ${rows.take(220).joinToString("\n")}
     private fun menuScanDirLabel(): String {
         val d = ScanMode.direction(this)
         val short = when (d) { ScanDirection.SCROLL -> "Top \u2192 Bottom"; ScanDirection.RTL -> "Right \u2192 Left"; ScanDirection.LTR -> "Left \u2192 Right" }
-        return "\U0001F9ED Scan direction: $short" + if (ScanMode.askBefore(this)) " (asks on \u26A1)" else " (no question)"
+        return "🧭 Scan direction: $short" + if (ScanMode.askBefore(this)) " (asks on \u26A1)" else " (no question)"
     }
 
     /** Menu: pick the scan direction for good and decide whether \u26A1 asks before every scan. */
