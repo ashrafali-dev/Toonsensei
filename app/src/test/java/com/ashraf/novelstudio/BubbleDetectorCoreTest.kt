@@ -80,7 +80,10 @@ class BubbleDetectorCoreTest {
     @Test fun twoBubblesAreSeparatedButOneBubbleIsNot() {
         assertTrue(C.inDifferentBubbles(dets, 100f, 100f, 500f, 100f))
         assertFalse(C.inDifferentBubbles(dets, 100f, 100f, 200f, 200f))
-        assertFalse("unknown is never a veto", C.inDifferentBubbles(dets, 100f, 100f, 200f, 900f))
+        // Restored working-branch rule: lettering clearly outside the balloon
+        // outline is a separate text (whisper/note), so it is a veto.
+        assertTrue("outside the balloon is separate", C.inDifferentBubbles(dets, 100f, 100f, 200f, 900f))
+        assertFalse("unknown near the balloon is not a veto", C.inDifferentBubbles(dets, 100f, 100f, 305f, 305f))
         assertFalse(C.inDifferentBubbles(null, 1f, 1f, 2f, 2f))
     }
 

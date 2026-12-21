@@ -74,7 +74,14 @@ class LineOcr(context: Context) {
     /** DBNet line detection inside the crop; returns line bitmaps top-to-bottom. */
     private fun detectLines(crop: Bitmap): List<Bitmap> {
         val limit = 960
-        val scale = min(1f, limit.toFloat() / max(crop.width, crop.height))
+        // Upscale small bubble crops (DBNet misses tiny lettering at native
+        // size), cap the long side at the detector limit.
+        val longest = max(crop.width, crop.height)
+        val scale = when {
+            longest > limit -> limit.toFloat() / longest
+            longest < 480 -> min(2f, 480f / longest)
+            else -> 1f
+        }
         val w = max(32, (crop.width * scale).toInt() / 32 * 32)
         val h = max(32, (crop.height * scale).toInt() / 32 * 32)
         val resized = Bitmap.createScaledBitmap(crop, w, h, true)
@@ -109,10 +116,14 @@ class LineOcr(context: Context) {
         val sx = crop.width.toFloat() / w
         val sy = crop.height.toFloat() / h
         return boxes.sortedBy { it.cy }.map { b ->
-            val x1 = max(0, (b.x1 * sx).toInt() - 3)
-            val y1 = max(0, (b.y1 * sy).toInt() - 3)
-            val x2 = min(crop.width, (b.x2 * sx).toInt() + 3)
-            val y2 = min(crop.height, (b.y2 * sy).toInt() + 3)
+            // Padding around the line box: recogniser needs breathing room
+            // or edge glyphs get clipped.
+            val padX = max(4, ((b.x2 - b.x1) * sx * 0.04f).toInt())
+            val padY = max(4, ((b.y2 - b.y1) * sy * 0.18f).toInt())
+            val x1 = max(0, (b.x1 * sx).toInt() - padX)
+            val y1 = max(0, (b.y1 * sy).toInt() - padY)
+            val x2 = min(crop.width, (b.x2 * sx).toInt() + padX)
+            val y2 = min(crop.height, (b.y2 * sy).toInt() + padY)
             Bitmap.createBitmap(crop, x1, y1, max(1, x2 - x1), max(1, y2 - y1))
         }
     }

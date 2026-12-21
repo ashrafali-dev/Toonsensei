@@ -236,8 +236,14 @@ internal class WebModeLayout(val titleOffset: Int, val bubbles: List<WmBubble>) 
                 return null
             }
 
+            // Empty bubbles were dropped when the request was built
+            // (MarkerCodec.build), so marker numbers run over the non-empty
+            // bubbles only; map them back to layout indexes here.
+            val sentIndexes = layout.bubbles.indices
+                .filter { layout.bubbles[it].sourceText.isNotBlank() }
+            if (sentIndexes.isEmpty()) return null
             val expectedFirst = 1 + layout.titleOffset
-            val expectedLast = expectedFirst + n - 1
+            val expectedLast = expectedFirst + sentIndexes.size - 1
             val byNo = HashMap<Int, String>()
             val seen = HashSet<Int>()
             val duplicates = HashSet<Int>()
@@ -267,7 +273,10 @@ internal class WebModeLayout(val titleOffset: Int, val bubbles: List<WmBubble>) 
             }
 
             duplicates.forEach { byNo.remove(it) }
-            val out = List(n) { i -> byNo[expectedFirst + i]?.replace(NL, " ") }
+            val out = MutableList<String?>(n) { null }
+            sentIndexes.forEachIndexed { k, bubbleIndex ->
+                out[bubbleIndex] = byNo[expectedFirst + k]?.replace(NL, " ")
+            }
             val placed = out.count { !it.isNullOrBlank() }
             if (placed == 0) {
                 OcrDiag.log("ALIGN", "bubbles=$n markers=${markers.size} -> REJECT (no usable entries)")

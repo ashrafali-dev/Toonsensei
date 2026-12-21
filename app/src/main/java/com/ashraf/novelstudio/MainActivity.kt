@@ -8909,11 +8909,9 @@ return t.length>=40?'TXT:'+t:'';
         // layout into ordinary paragraph markers: that sends text with no coordinates and cannot be placed safely.
         val storedLayout = if (imageMode)
             (WebModeLayoutStore.getScan(ch.url) ?: WebModeLayoutStore.get(this, ch.url)) else null
-        if (imageMode && (storedLayout == null || storedLayout.bubbles.isEmpty() ||
-                storedLayout.bubbles.none { it.sourceText.isNotBlank() })) {
-            abortImageTranslationWithoutRegions(tok, ch, "OCR returned no positioned text regions")
-            return
-        }
+        // No abort guard: a missing/empty layout falls back to plain paragraph
+        // markers from the chapter text instead of killing the job outright
+        // (the guard turned recoverable scans into "nothing happens").
         // Keep the marker offset and request body in sync. If a title marker is requested, include its body too;
         // a bare titleOffset=1 used to shift all bubble markers while the prompt actually started at [001].
         val comicLayout = if (imageMode && storedLayout != null) {
@@ -8928,11 +8926,6 @@ return t.length>=40?'TXT:'+t:'';
             addInternalMarkers(ch.text, splitSingleLines = isWtrLab)
         }
         val markerCount = Regex("(?m)^\\[\\d{3,}\\] ").findAll(marked).count()
-        if (imageMode && (comicLayout == null ||
-                markerCount != MarkerCodec.expectedMarkers(comicLayout.bubbles, comicLayout.titleOffset, markerTitle))) {
-            abortImageTranslationWithoutRegions(tok, ch, "OCR region markers did not match the bubble layout")
-            return
-        }
         jobMarkers = markerCount
         jobLinesDone = 0
         val markerInstruction = """
@@ -9724,6 +9717,38 @@ Do not invent text. Keep each translation short enough to fit a speech bubble.
         }
     }
 
+    // Whole-chapter scan reply left real dialogue bubbles empty (the chatbot skipped them). The read-ahead path
+    // already retried such bubbles once; the scan path never did, so e.g. 47 of 198 bubbles stayed untranslated.
+    private val scanMissingRetried = HashSet<String>()
+
+    private fun retryMissingScanBubbles(ch: Chapter, layout: WebModeLayout, placed: List<String?>) {
+        val key = cleanUrl(ch.url)
+        if (!scanMissingRetried.add(key)) return
+        val missing = layout.bubbles.filterIndexed { i, b ->
+            placed.getOrNull(i).isNullOrBlank() &&
+                !UiChromeFilter.isChrome(b.sourceText) &&
+                b.sourceText.count { it.isLetter() } >= 3 &&
+                b.translatedText.isBlank()
+        }
+        OcrDiag.log("ALIGN_SCAN_RETRY", "scan reply left ${missing.size} real-text bubbles empty of ${layout.bubbles.size}")
+        if (missing.isEmpty()) return
+        handler.postDelayed({
+            if (lastChapter !== ch || cleanUrl(novelWv.url.orEmpty()) != key) return@postDelayed
+            if (running != null || queue.isNotEmpty() || activePlacementIds.isNotEmpty()) {
+                handler.postDelayed({ scanMissingRetried.remove(key); retryMissingScanBubbles(ch, layout, placed) }, 1500L)
+                return@postDelayed
+            }
+            val full = WebModeLayoutStore.getScan(ch.url) ?: layout
+            val batchLayout = WebModeLayout(0, missing)
+            val chapter = ch.copy(text = missing.joinToString("\n\n") { it.sourceText.trim() }, contentSel = "")
+            // Merge target must stay the full chapter layout; the retry batch only carries the missing bubbles.
+            WebModeLayoutStore.replace(this, ch.url, WebModeLayout.translated(full, placed))
+            WebModeLayoutStore.setScan(chapter.url, batchLayout)
+            registerRealtimeBatch(chapter, emptySet(), batchLayout)
+            handleChapter(chapter, useSavedTranslation = false)
+        }, 800L)
+    }
+
     private fun applyTranslation(ch: Chapter, text: String, retry: Boolean) {
         // Web Mode (image chapters): there is no text node to replace, so show a reader panel instead.
         if (webModeOn() && ch.contentSel.isBlank()) {
@@ -9787,6 +9812,8 @@ Do not invent text. Keep each translation short enough to fit a speech bubble.
                     hasTr = true
                     shownTranslated = true
                     updatePill()
+                    if (!livePanelBatch && wmLayout != null && wmPlaced != null)
+                        retryMissingScanBubbles(ch, wmLayout, wmPlaced)
                 } else {
                     if (livePanelBatch) {
                         releaseDeepSeekHashBatch(ch)

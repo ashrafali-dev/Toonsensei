@@ -79,9 +79,20 @@ object Engine2Models {
 
     fun file(c: Context, m: ModelFile): File = File(dir(c), m.fileName)
 
+    // Verified-ready cache: isReady is called per slice, and hashing ~34 MB of
+    // models every time stalled OCR. Key = path + length + mtime, so a replaced
+    // file is re-verified once.
+    private val readyCache = HashMap<String, Boolean>()
+
+    @Synchronized
     fun isReady(c: Context, m: ModelFile): Boolean {
         val f = file(c, m)
-        return f.exists() && f.length() == m.sizeBytes && sha256(f) == m.sha256
+        if (!f.exists() || f.length() != m.sizeBytes) return false
+        val key = f.absolutePath + "|" + f.length() + "|" + f.lastModified()
+        readyCache[key]?.let { return it }
+        val ok = sha256(f) == m.sha256
+        readyCache[key] = ok
+        return ok
     }
 
     /** Blocking download with progress callback (call from a background thread). */

@@ -40,7 +40,7 @@ internal object BubbleDetectorCore {
 
         /** Compatibility constructor for the older mask-based helpers. */
         constructor(label: Int, score: Float, l: Int, t: Int, r: Int, b: Int, mask: Mask?) :
-            this(label, score, l, t, r, b, null) { maskOverride = mask }
+            this(label, score, l, t, r, b, null as BubbleSegCore.Seg?) { maskOverride = mask }
 
         /**
          * The balloon outline as a sampled mask: the explicit mask when one was
@@ -215,14 +215,24 @@ internal object BubbleDetectorCore {
         return (iw.toLong() * ih).toFloat() / small.area
     }
 
-    /** Joins the detections of overlapping tiles: the same object seen twice is kept once (best score). */
+    /**
+     * Joins the detections of overlapping tiles: the same object seen twice is kept once.
+     * A balloon cut by a tile edge comes back truncated in one tile and whole in the
+     * overlapping tile; containment (>= 0.85 of the smaller box inside the bigger, same
+     * label) marks them as one balloon, and the BIGGER box wins even at a lower score --
+     * keeping the truncated box shifted the translation toward the tile edge.
+     */
     fun merge(all: List<Det>, maxOut: Int = 150): List<Det> {
         val kept = ArrayList<Det>()
         for (d in all.sortedByDescending { it.score }) {
             var dup = false
-            for (k in kept) {
+            for (i in kept.indices) {
+                val k = kept[i]
                 if (k.label != d.label) continue
-                if (iou(d, k) > 0.5f || containedShare(if (d.area <= k.area) d else k, if (d.area <= k.area) k else d) > 0.85f) {
+                val small = if (d.area <= k.area) d else k
+                val big = if (d.area <= k.area) k else d
+                if (iou(d, k) > 0.5f || containedShare(small, big) > 0.85f) {
+                    if (d.area > k.area * 1.15f) kept[i] = d
                     dup = true; break
                 }
             }

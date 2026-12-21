@@ -67,7 +67,9 @@ class BubbleTextDetector(context: Context) {
         )
         val sizeTensor = OnnxTensor.createTensor(
             env,
-            LongBuffer.wrap(longArrayOf(slice.width.toLong(), slice.height.toLong())),
+            // RT-DETR orig_target_sizes is [height, width]; (w,h) scaled every
+            // box wrong on non-square slices.
+            LongBuffer.wrap(longArrayOf(slice.height.toLong(), slice.width.toLong())),
             longArrayOf(1, 2),
         )
         val out = ArrayList<Detection>()

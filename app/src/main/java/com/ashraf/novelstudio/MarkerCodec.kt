@@ -41,9 +41,10 @@ internal object MarkerCodec {
             sb.append(marker(no++)).append(' ').append(oneLine(title)).append('\n')
         }
         for (b in bubbles) {
-            // A bubble with no text still gets its marker: dropping it would shift every later number,
-            // which is exactly the bug this class replaces. An empty body tells the model to answer
-            // nothing for that bubble, and the empty reply is simply not placed.
+            // Empty bubbles are dropped on BOTH sides (build + expectedMarkers +
+            // align): sending a blank marker only invites the model to fill it
+            // with a neighbour's translation and shift everything after it.
+            if (b.sourceText.isBlank()) continue
             sb.append(marker(no++)).append(' ').append(oneLine(b.sourceText)).append('\n')
         }
         return sb.toString().trimEnd()
@@ -51,7 +52,8 @@ internal object MarkerCodec {
 
     /** How many markers [build] would emit, so callers can assert marker count == bubble count. */
     fun expectedMarkers(bubbles: List<WmBubble>, titleOffset: Int = 0, title: String = ""): Int =
-        bubbles.size + if (titleOffset > 0 && title.isNotBlank()) 1 else 0
+        bubbles.count { it.sourceText.isNotBlank() } +
+            if (titleOffset > 0 && title.isNotBlank()) 1 else 0
 
     /** True when the reply carries at least one marker (so positional fallback must not be used). */
     fun hasMarkers(text: String): Boolean = MARK.containsMatchIn(text)

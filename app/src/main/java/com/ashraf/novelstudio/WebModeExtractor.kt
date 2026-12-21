@@ -2770,13 +2770,11 @@ internal class WebModeExtractor(
                 out.add(nb)
             }
             } finally {
-                // The detector reads [bmp]; the caller recycles it right after this function, so never leave it running.
-                val pendingDet = detFuture
-                if (pendingDet != null) {
-                    try { pendingDet.get(20, java.util.concurrent.TimeUnit.SECONDS) }
-                    catch (_: InterruptedException) { Thread.currentThread().interrupt(); try { pendingDet.cancel(true) } catch (_: Throwable) {} }
-                    catch (_: Throwable) { try { pendingDet.cancel(true) } catch (_: Throwable) {} }
-                }
+                // Never wait for the detector here: the old finally-block 20 s wait sat
+                // beside OCR and held the whole slice hostage ("bubbles appear but
+                // cannot be read"). A still-running detection is simply dropped;
+                // its result would only have refined geometry.
+                detFuture?.cancel(false)
                 // Structured diagnostics: counts and timings only, never recognised text.
                 Log.i(TAG, "slice job=$id mode=${if (fastMode) "fast" else "full"} ocrMs=$ocrMs groupingMs=$groupMs bubbleFitMs=$fitMs " +
                     "sliceTotalMs=${android.os.SystemClock.elapsedRealtime() - tSlice} lines=$lineCount " +

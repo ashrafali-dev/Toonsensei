@@ -28,11 +28,15 @@ class MarkerCodecTest {
         assertTrue(marked.contains("[001] first second"))
     }
 
-    @Test fun `empty bubble text still gets a marker so later numbers do not shift`() {
+    @Test fun `empty bubbles are dropped on both sides`() {
         val bubbles = listOf(bubble("alpha"), bubble("   "), bubble("gamma"))
         val marked = MarkerCodec.build(bubbles)
-        assertEquals(listOf(1, 2, 3), MarkerCodec.numbers(marked))
-        assertEquals(3, MarkerCodec.expectedMarkers(bubbles))
+        assertEquals(listOf(1, 2), MarkerCodec.numbers(marked))
+        assertEquals(2, MarkerCodec.expectedMarkers(bubbles))
+        // Align maps marker 2 back to gamma (layout index 2), not the empty bubble.
+        val layout = WebModeLayout(0, bubbles)
+        val placed = WebModeLayout.align("[001] A\n[002] G", layout)
+        assertEquals(listOf("A", null, "G"), placed)
     }
 
     @Test fun `a 900-char bubble is never chunked into extra markers`() {
