@@ -71,6 +71,21 @@ internal object BubbleGrouping {
     private fun hOverlap(a: OcrBlock, b: OcrBlock): Float =
         minOf(a.cx + a.w / 2f, b.cx + b.w / 2f) - maxOf(a.cx - a.w / 2f, b.cx - b.w / 2f)
 
+    fun verticalNeighbour(a: OcrBlock, b: OcrBlock): Boolean {
+        val fa = font(a); val fb = font(b)
+        if (fa <= 0f || fb <= 0f) return false
+        val ratio = fa / fb
+        if (ratio < 0.5f || ratio > 2.0f) return false
+        val scale = maxOf(fa, fb)
+        // Same column, stacked.
+        if (Math.abs(a.cx - b.cx) <= maxOf(a.w, b.w) * 0.7f && gap(a, b) <= scale * 1.4f) return true
+        // Side-by-side columns of one sentence: overlapping vertical band, adjacent in x.
+        val bandA = a.cy - a.h / 2f; val bandB = b.cy - b.h / 2f
+        val bandOverlap = maxOf(0f, minOf(a.cy + a.h / 2f, b.cy + b.h / 2f) - maxOf(bandA, bandB))
+        val adjacentX = Math.abs(a.cx - b.cx) - (a.w + b.w) / 2f
+        return bandOverlap > maxOf(a.h, b.h) * 0.4f && adjacentX <= scale * 2.5f
+    }
+
     /** Pairwise rule used while no bubble outline is known (generic gap <= 1 font, aligned, similar font). */
     fun sameBubbleFast(a: OcrBlock, b: OcrBlock): Boolean =
         // OCR boxes often leave a larger vertical gap than the glyph height inside tall Korean webtoon balloons.

@@ -4921,7 +4921,6 @@ return t.length>=40?'TXT:'+t:'';
         if (level == TRIM_MEMORY_RUNNING_LOW || level == TRIM_MEMORY_RUNNING_CRITICAL || level >= TRIM_MEMORY_COMPLETE) {
             CrashLog.note("memory pressure level=$level")
             // Free the largest optional live-memory consumers without blocking Android's UI callback.
-            WebModeExtractor.trimDetectorCaches()
             BubbleDetector.onMemoryPressure(level)
         }
     }
@@ -11283,7 +11282,7 @@ ${rows.take(220).joinToString("\n")}
     private fun menuScanDirLabel(): String {
         val d = ScanMode.direction(this)
         val short = when (d) { ScanDirection.SCROLL -> "Top \u2192 Bottom"; ScanDirection.RTL -> "Right \u2192 Left"; ScanDirection.LTR -> "Left \u2192 Right" }
-        return "\U0001F9ED Scan direction: $short" + if (ScanMode.askBefore(this)) " (asks on \u26A1)" else " (no question)"
+        return "\uD83E\uDDED Scan direction: $short" + if (ScanMode.askBefore(this)) " (asks on \u26A1)" else " (no question)"
     }
 
     /** Menu: pick the scan direction for good and decide whether \u26A1 asks before every scan. */
