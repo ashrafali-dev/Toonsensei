@@ -2156,6 +2156,7 @@ one-word translation. Each marker must stay faithful to its own ${Langs.source(t
                 val sendFailed = fields.getOrNull(5) == "failed"
                 val uiDone = fields.getOrNull(6) == "1"
                 val meaningfulReply = fields.getOrNull(7) == "1"
+                val filledReply = fields.getOrNull(8) == "1"
                 val got = fields.getOrNull(4) == "1" || count > n0
                 val effectiveLen = if (got) len else 0
                 val baseLen0 = if (firstLen >= 0) firstLen else if (got) effectiveLen else -1
@@ -2183,7 +2184,12 @@ one-word translation. Each marker must stay faithful to its own ${Langs.source(t
                 val completedWithoutStop = got && meaningfulReply && effectiveLen >= maxOf(minReplyLength, expectedFloor) &&
                     !streaming && stableNow >= noSignalStable &&
                     (deepSeek || allMarkers || effectiveLen >= expectedFloor)
-                val completed = completedByMarkers || completedByUi || completedAfterStop || completedWithoutStop
+                // Same rescue as pollJob: all markers filled + long-stable + not streaming
+                // is finished even if the meaningful heuristic says no.
+                val completedByStableMarkers = got && allMarkers && filledReply &&
+                    effectiveLen >= minReplyLength && !streaming && stableNow >= 8
+                val completed = completedByMarkers || completedByUi || completedAfterStop ||
+                    completedWithoutStop || completedByStableMarkers
 
                 if (completed) {
                     worker.evaluateJavascript(Js.readText()) { answerRaw ->
@@ -3294,6 +3300,9 @@ return t.length>=40?'TXT:'+t:'';
     // 2 reply is being written, 3 reply looks finished and is being verified.
     @Volatile private var chatPhase = 0
     @Volatile private var chatPhaseAtMs = 0L
+    // Throttles the "pollJob waiting" diagnostic log for replies that look finished
+    // on screen but have not passed a completion rule yet.
+    @Volatile private var lastPollDiagAtMs = 0L
     private var activityChip: ActivityChip? = null
     private var chipIdleTicks = 0
 
@@ -8932,13 +8941,22 @@ Do not invent text. Keep each translation short enough to fit a speech bubble.
                 // completion: require the reply to stay unchanged across multiple polls.
                 val streamEnded = sawStream && !streaming
                 val livePanelBatch = isDeepSeekLivePanel(ch)
-                // A one-bubble reply may be only a few Bengali characters. Normal novel jobs retain
-                // the conservative length threshold; live bubbles finish by markers + stable output.
-                val minReplyLength = if (livePanelBatch) 2 else 50
-                val expectedFloor = if (livePanelBatch) 2 else maxOf(
-                    120,
-                    minOf((expectedLen(ch) * 0.55).toInt(), (ch.text.length * 0.85).toInt())
-                )
+                // Any comic/image job (Scan, Live, manual tap) can legitimately answer with a
+                // handful of Bengali characters: two bubbles may be "[001] দানব, দূর হও!
+                // [002] গররর!" (~30 chars). The old 50-char floor applied to every non-live
+                // job, so such a reply sat in "Checking the answer" until the 6-minute
+                // timeout even though every marker was present and stable. Only novel
+                // chapter jobs keep the conservative length threshold.
+                val imageJob = webModeOn() && ch.contentSel.isBlank()
+                val minReplyLength = if (livePanelBatch || imageJob) 2 else 50
+                val expectedFloor = when {
+                    livePanelBatch -> 2
+                    imageJob -> maxOf(2, minOf(120, (ch.text.length * 0.55).toInt()))
+                    else -> maxOf(
+                        120,
+                        minOf((expectedLen(ch) * 0.55).toInt(), (ch.text.length * 0.85).toInt())
+                    )
+                }
                 val markerStableNeeded = if (livePanelBatch) RealtimeCompletionPolicy.stableThreshold(this, 4, realtimeThreshold = 2) else 4
                 val uiStableNeeded = if (livePanelBatch) RealtimeCompletionPolicy.stableThreshold(this, 8, realtimeThreshold = 2) else 8
                 val stopStableNeeded = if (livePanelBatch) RealtimeCompletionPolicy.stableThreshold(this, 8, realtimeThreshold = 2) else 8
@@ -8963,8 +8981,26 @@ Do not invent text. Keep each translation short enough to fit a speech bubble.
                 val completedWithoutStopSignal = got && usableRealtimeReply && effLen >= minReplyLength &&
                     !sawStream && !streaming && st >= noSignalStableNeeded &&
                     (deepSeekRealtime || allMarkers || effLen >= expectedFloor)
+                // Last-resort rescue: every marker present, every marker filled, text unchanged
+                // across many polls and not streaming is a finished answer, whatever the
+                // meaningful/length heuristics think. Without this a heuristic false-negative
+                // left a complete reply unplaced for minutes.
+                val completedByStableMarkers = got && allMarkers && filledReply && effLen >= 2 &&
+                    !streaming && st >= 8
                 val completed = completedByMarkers || completedByUi ||
-                    completedAfterStop || completedWithoutStopSignal
+                    completedAfterStop || completedWithoutStopSignal || completedByStableMarkers
+                if (!completed && got && elapsed > 15_000L &&
+                    System.currentTimeMillis() - lastPollDiagAtMs > 10_000L) {
+                    lastPollDiagAtMs = System.currentTimeMillis()
+                    Log.i(
+                        "NovelStudioOCR",
+                        "pollJob waiting elapsed=" + elapsed + " len=" + effLen +
+                            " found=" + found + "/" + total + " streaming=" + streaming +
+                            " meaningful=" + meaningfulReply + " filled=" + filledReply +
+                            " live=" + livePanelBatch + " image=" + imageJob +
+                            " stable=" + st + " sawStream=" + sawStream
+                    )
+                }
 
                 progress = if (completed) 100 else if (!got) 3 else maxOf(progress, pct)
                 updateProgressUi()
@@ -9040,7 +9076,10 @@ Do not invent text. Keep each translation short enough to fit a speech bubble.
                 failJob(tok, ch, "The chatbot did not send any text. Just wait — the app will try again by itself.", autoRetry = true)
                 return@evaluateJavascript
             }
-            if (rawTranslation.length < (if (livePanelBatch) 2 else 30)) {
+            // Comic/image jobs may legitimately answer in a few characters (two short
+            // bubbles); the 30-char floor is a novel-chapter sanity check only.
+            val imageJob = webModeOn() && ch.contentSel.isBlank()
+            if (rawTranslation.length < (if (livePanelBatch || imageJob) 2 else 30)) {
                 failJob(tok, ch, "Could not read the answer")
                 return@evaluateJavascript
             }
@@ -9048,7 +9087,7 @@ Do not invent text. Keep each translation short enough to fit a speech bubble.
             // clipboard or saved chapter, but keep the raw marked response for DOM
             // insertion so paragraph alignment survives AI formatting changes.
             val t = stripInternalMarkers(rawTranslation)
-            if (t.isBlank() || (!livePanelBatch && t.length < 30)) {
+            if (t.isBlank() || (!livePanelBatch && !imageJob && t.length < 30)) {
                 failJob(tok, ch, "Could not read the translation")
                 return@evaluateJavascript
             }
