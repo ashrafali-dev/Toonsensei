@@ -20,8 +20,17 @@ function check(name, cond) {
 // ---- structure: old home gone, Extensions | Workspace present
 check('old HomeView screen removed', !/class HomeView/.test(homeKt) && !/HomeView\(/.test(mainKt));
 check('ExtensionsView is the landing screen', /extensionsView = ExtensionsView\(this\)/.test(mainKt));
-check('bottom bar Extensions | Workspace',
-  /text = "Extensions"/.test(extensionsUiKt) && /text = "Workspace"/.test(extensionsUiKt));
+check('bottom nav Extensions | Workspace, section tabs on top',
+  extensionsUiKt.includes('bottomItem("Extensions", Ic.GLOBE') &&
+  extensionsUiKt.includes('bottomItem("Workspace", Ic.HOME') &&
+  extensionsUiKt.includes('Section.UPDATES to "Updates"') &&
+  extensionsUiKt.includes('Section.LIBRARY to "Library"') &&
+  extensionsUiKt.includes('Section.BROWSE to "Browse"') &&
+  extensionsUiKt.includes('Section.EXTENSIONS to "Extensions"'));
+check('Browse opens first with Popular | Latest',
+  /private var section = Section\.BROWSE/.test(extensionsUiKt) &&
+  extensionsUiKt.includes('false to "Popular"') && extensionsUiKt.includes('true to "Latest"') &&
+  extensionsUiKt.includes('BrowseFeedLoader.load'));
 check('Novel | Webtoon tabs', /"Novel"/.test(extensionsUiKt) && /"Webtoon"/.test(extensionsUiKt));
 check('Updates / Library / Extensions sections',
   /Section\.UPDATES/.test(extensionsUiKt) && /Section\.LIBRARY/.test(extensionsUiKt) &&
@@ -92,7 +101,7 @@ async function runScript(name, vars, globals) {
   check('mangadex search maps title/cover/author',
     books.length === 1 && books[0].title === 'Berserk of Gluttony' &&
     books[0].url === 'https://mangadex.org/title/' + mangaId &&
-    books[0].cover.includes('/covers/' + mangaId + '/cover.jpg.256.jpg') &&
+    books[0].cover.includes('/covers/' + mangaId + '/cover.jpg.512.jpg') &&
     books[0].author === 'Ichika Isshiki');
 
   const feedFetch = async () => ({ json: async () => ({ total: 3, data: [

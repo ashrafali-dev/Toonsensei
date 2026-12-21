@@ -16,9 +16,13 @@ package com.ashraf.novelstudio
  * phone-verified in the store list. Bato.to (closed) and sto.cx (parked
  * domain) were checked and left out.
  *
- * Browse lists (2026-12-21): popular/latest URLs were checked live from the
- * build sandbox where the site answered (Asura, Flame, WEBTOON ranking +
- * daily schedule, WuxiaWorld, NovelBin popular); the rest follow each site's
+ * Browse lists (live research 2026-12-21): Asura /browse?sort=popular|update
+ * (astro-island props), Flame home __NEXT_DATA__, WEBTOON /en/ranking/popular,
+ * ManhwaTop Madara ?m_orderby=views|latest, WuxiaWorld lite home sections.
+ * Reaper Scans is dead (closed 2025; the hyphen domain is fake) and was
+ * removed from the store. NovelBin is dead too; its successor novelping.com
+ * (/sort/hot, /sort/updates) replaces it. Tapas is unverified and shuts
+ * down 2027-03-31, so it is short-term only. The rest follow each site's
  * long-standing list-page addresses and are phone-unverified like their
  * search scripts. A blank latestUrl means no known Latest list page; the
  * Browse screen says so instead of showing the Popular list under a wrong
@@ -62,8 +66,74 @@ object SourceCatalog {
             kind = SourceKind.WEBTOON, lang = "en",
             baseUrl = "https://asurascans.com/",
             searchUrl = "https://asurascans.com/browse/comics?search={query}",
-            popularUrl = "https://asurascans.com/browse/comics",
-            latestUrl = "https://asurascans.com/browse/comics?sort=latest",
+            popularUrl = "https://asurascans.com/browse?sort=popular",
+            latestUrl = "https://asurascans.com/browse?sort=update",
+            scriptPopular = """
+var seen={},out=[];
+function walk(o){
+  if(!o||out.length>=20)return;
+  if(Array.isArray(o)){o.forEach(walk);return;}
+  if(typeof o==='object'){
+    var slug=o.slug||o.series_slug||'';
+    var title=o.title||o.name||'';
+    var cover=o.cover_url||o.coverUrl||o.cover||o.thumbnail||'';
+    if(slug&&title&&typeof title==='string'){
+      var url='https://asurascans.com/comics/'+slug;
+      if(!seen[url]){seen[url]=1;out.push({title:title,url:url,cover:cover||'',author:''});}
+    }
+    Object.keys(o).forEach(function(k){walk(o[k]);});
+  }
+}
+var islands=document.querySelectorAll('astro-island[props]');
+for(var i=0;i<islands.length;i++){
+  try{walk(JSON.parse(islands[i].getAttribute('props')));}catch(e){}
+}
+if(out.length)return out;
+var links=document.querySelectorAll('a[href*="/comics/"]');
+for(var i=0;i<links.length&&out.length<20;i++){
+  var a=links[i],href=a.href.split('?')[0];
+  if(!/\/comics\/[a-z0-9-]+$/.test(href)||seen[href])continue;
+  var img=a.querySelector('img')||(a.parentElement?a.parentElement.querySelector('img'):null);
+  var tt=(img&&img.alt?img.alt:'').trim()||(a.innerText||'').trim().split('\n')[0].trim();
+  if(tt.length<2)continue;
+  seen[href]=1;
+  out.push({title:tt,url:href,cover:img?(img.src||img.getAttribute('data-src')||''):'',author:''});
+}
+return out;
+""",
+            scriptLatest = """
+var seen={},out=[];
+function walk(o){
+  if(!o||out.length>=20)return;
+  if(Array.isArray(o)){o.forEach(walk);return;}
+  if(typeof o==='object'){
+    var slug=o.slug||o.series_slug||'';
+    var title=o.title||o.name||'';
+    var cover=o.cover_url||o.coverUrl||o.cover||o.thumbnail||'';
+    if(slug&&title&&typeof title==='string'){
+      var url='https://asurascans.com/comics/'+slug;
+      if(!seen[url]){seen[url]=1;out.push({title:title,url:url,cover:cover||'',author:''});}
+    }
+    Object.keys(o).forEach(function(k){walk(o[k]);});
+  }
+}
+var islands=document.querySelectorAll('astro-island[props]');
+for(var i=0;i<islands.length;i++){
+  try{walk(JSON.parse(islands[i].getAttribute('props')));}catch(e){}
+}
+if(out.length)return out;
+var links=document.querySelectorAll('a[href*="/comics/"]');
+for(var i=0;i<links.length&&out.length<20;i++){
+  var a=links[i],href=a.href.split('?')[0];
+  if(!/\/comics\/[a-z0-9-]+$/.test(href)||seen[href])continue;
+  var img=a.querySelector('img')||(a.parentElement?a.parentElement.querySelector('img'):null);
+  var tt=(img&&img.alt?img.alt:'').trim()||(a.innerText||'').trim().split('\n')[0].trim();
+  if(tt.length<2)continue;
+  seen[href]=1;
+  out.push({title:tt,url:href,cover:img?(img.src||img.getAttribute('data-src')||''):'',author:''});
+}
+return out;
+""",
             verified = true,
             note = "Partially verified live; some steps need phone check",
             scriptSearch = """
@@ -117,7 +187,80 @@ return {title:(document.title||'').replace(/\s*[-|].*${'$'}/,'').trim(),images:i
             kind = SourceKind.WEBTOON, lang = "en",
             baseUrl = "https://flamecomics.xyz/",
             searchUrl = "https://flamecomics.xyz/browse?search={query}",
-            popularUrl = "https://flamecomics.xyz/browse",
+            popularUrl = "https://flamecomics.xyz/",
+            latestUrl = "https://flamecomics.xyz/",
+            scriptPopular = """
+var seen={},out=[];
+function pushBook(title,slug,cover){
+  if(!title||!slug)return;
+  var url='https://flamecomics.xyz/series/'+slug;
+  if(seen[url]||out.length>=6)return;
+  seen[url]=1;out.push({title:title,url:url,cover:cover||'',author:''});
+}
+function walk(o,hot){
+  if(!o||out.length>=6)return;
+  if(Array.isArray(o)){o.forEach(function(x){walk(x,hot);});return;}
+  if(typeof o==='object'){
+    var slug=o.slug||o.series_slug||o.id||'';
+    var title=o.title||o.name||'';
+    var cover=o.cover||o.cover_url||o.thumbnail||o.image||'';
+    if(hot&&slug&&title&&typeof title==='string'&&typeof slug==='string')pushBook(title,slug,cover);
+    Object.keys(o).forEach(function(k){
+      walk(o[k],hot||/popular|trending|hot/i.test(k));
+    });
+  }
+}
+var nd=document.getElementById('__NEXT_DATA__');
+if(nd){try{walk(JSON.parse(nd.textContent),false);}catch(e){}}
+if(out.length)return out;
+var links=document.querySelectorAll('a[href*="/series/"]');
+for(var i=0;i<links.length&&out.length<6;i++){
+  var a=links[i],href=a.href.split('?')[0];
+  if(seen[href])continue;
+  var img=a.querySelector('img')||(a.parentElement?a.parentElement.querySelector('img'):null);
+  var tt=(img&&img.alt?img.alt:'').trim()||(a.innerText||'').trim().split('\n')[0].trim();
+  if(tt.length<2)continue;
+  seen[href]=1;
+  out.push({title:tt,url:href,cover:img?(img.src||img.getAttribute('data-src')||''):'',author:''});
+}
+return out;
+""",
+            scriptLatest = """
+var seen={},out=[];
+function pushBook(title,slug,cover){
+  if(!title||!slug)return;
+  var url='https://flamecomics.xyz/series/'+slug;
+  if(seen[url]||out.length>=24)return;
+  seen[url]=1;out.push({title:title,url:url,cover:cover||'',author:''});
+}
+function walk(o,hot){
+  if(!o||out.length>=24)return;
+  if(Array.isArray(o)){o.forEach(function(x){walk(x,hot);});return;}
+  if(typeof o==='object'){
+    var slug=o.slug||o.series_slug||o.id||'';
+    var title=o.title||o.name||'';
+    var cover=o.cover||o.cover_url||o.thumbnail||o.image||'';
+    if(hot&&slug&&title&&typeof title==='string'&&typeof slug==='string')pushBook(title,slug,cover);
+    Object.keys(o).forEach(function(k){
+      walk(o[k],hot||/latest|recent|update/i.test(k));
+    });
+  }
+}
+var nd=document.getElementById('__NEXT_DATA__');
+if(nd){try{walk(JSON.parse(nd.textContent),false);}catch(e){}}
+if(out.length)return out;
+var links=document.querySelectorAll('a[href*="/series/"]');
+for(var i=0;i<links.length&&out.length<24;i++){
+  var a=links[i],href=a.href.split('?')[0];
+  if(seen[href])continue;
+  var img=a.querySelector('img')||(a.parentElement?a.parentElement.querySelector('img'):null);
+  var tt=(img&&img.alt?img.alt:'').trim()||(a.innerText||'').trim().split('\n')[0].trim();
+  if(tt.length<2)continue;
+  seen[href]=1;
+  out.push({title:tt,url:href,cover:img?(img.src||img.getAttribute('data-src')||''):'',author:''});
+}
+return out;
+""",
             verified = true,
             note = "",
             scriptSearch = """
@@ -190,7 +333,7 @@ return {title:(document.title||'').replace(/\s*[-|].*${'$'}/,'').trim(),images:i
             kind = SourceKind.WEBTOON, lang = "en",
             baseUrl = "https://www.webtoons.com/en/",
             searchUrl = "https://m.webtoons.com/en/search?keyword={query}",
-            popularUrl = "https://www.webtoons.com/en/ranking",
+            popularUrl = "https://www.webtoons.com/en/ranking/popular",
             latestUrl = "https://m.webtoons.com/en/dailySchedule",
             verified = true,
             note = "Partially verified live; some steps need phone check",
@@ -253,8 +396,8 @@ return {title:h?(h.innerText||'').trim():'',images:imgs};
             baseUrl = "https://tapas.io/",
             searchUrl = "https://m.tapas.io/search?q={query}",
             popularUrl = "https://tapas.io/comics",
-            verified = true,
-            note = "",
+            verified = false,
+            note = "Unverified; Tapas shuts down 2027-03-31 (short-term only)",
             scriptSearch = """
 var seen={},out=[];
 var items=document.querySelectorAll('[data-href*="/series/"], a[href*="/series/"]');
@@ -302,6 +445,40 @@ return {title:(document.title||'').replace(/^Read\s+/,'').replace(/\s*\|.*${'$'}
             searchUrl = "https://manhwatop.com/?s={query}&post_type=wp-manga",
             popularUrl = "https://manhwatop.com/manga/?m_orderby=views",
             latestUrl = "https://manhwatop.com/manga/?m_orderby=latest",
+            scriptPopular = """
+var seen={},out=[];
+var cards=document.querySelectorAll('div.page-item-detail');
+for(var i=0;i<cards.length&&out.length<40;i++){
+  var a=cards[i].querySelector('a[href*="/manga/"]');
+  if(!a)continue;
+  var href=a.href.split('?')[0];
+  if(seen[href])continue;
+  var img=cards[i].querySelector('img');
+  var t=(a.title||a.innerText||'').trim().replace(/\s+/g,' ');
+  if(t.length<2&&img)t=(img.alt||'').trim();
+  if(t.length<2)continue;
+  seen[href]=1;
+  out.push({title:t,url:href,cover:img?(img.getAttribute('data-src')||img.src||''):'',author:''});
+}
+return out;
+""",
+            scriptLatest = """
+var seen={},out=[];
+var cards=document.querySelectorAll('div.page-item-detail');
+for(var i=0;i<cards.length&&out.length<40;i++){
+  var a=cards[i].querySelector('a[href*="/manga/"]');
+  if(!a)continue;
+  var href=a.href.split('?')[0];
+  if(seen[href])continue;
+  var img=cards[i].querySelector('img');
+  var t=(a.title||a.innerText||'').trim().replace(/\s+/g,' ');
+  if(t.length<2&&img)t=(img.alt||'').trim();
+  if(t.length<2)continue;
+  seen[href]=1;
+  out.push({title:t,url:href,cover:img?(img.getAttribute('data-src')||img.src||''):'',author:''});
+}
+return out;
+""",
             verified = false,
             note = "Not yet phone-verified",
             scriptSearch = """
@@ -346,65 +523,11 @@ return {title:(document.title||'').trim(),images:imgs};
 """
         ),
         Entry(
-            id = "catalog-reaper-scans", name = "Reaper Scans",
-            kind = SourceKind.WEBTOON, lang = "en",
-            baseUrl = "https://reaper-scans.com/",
-            searchUrl = "https://reaper-scans.com/comics?search={query}",
-            popularUrl = "https://reaper-scans.com/comics",
-            verified = false,
-            note = "Not yet phone-verified",
-            scriptSearch = """
-for(var w=0;w<20&&!document.querySelector('a[href*="/comic"]');w++)
-  await new Promise(function(r){setTimeout(r,400);});
-var q=QUERY.toLowerCase(),seen={},out=[];
-var links=document.querySelectorAll('a[href*="/comic"], a[href*="/series/"]');
-for(var i=0;i<links.length&&out.length<40;i++){
-  var a=links[i],href=a.href.split('?')[0];
-  if(/chapter/i.test(href)||seen[href])continue;
-  var img=a.querySelector('img')||(a.parentElement?a.parentElement.querySelector('img'):null);
-  var t=(img&&img.alt?img.alt:'').trim()||(a.innerText||'').trim().split('\n')[0].trim();
-  if(t.length<2||(q&&t.toLowerCase().indexOf(q)<0))continue;
-  seen[href]=1;
-  out.push({title:t,url:href,cover:img?(img.src||img.getAttribute('data-src')||''):'',author:''});
-}
-return out;
-""",
-            scriptChapters = """
-for(var w=0;w<20&&!document.querySelector('a[href*="chapter"]');w++)
-  await new Promise(function(r){setTimeout(r,400);});
-var seen={},out=[];
-var links=document.querySelectorAll('a[href*="chapter"]');
-for(var i=0;i<links.length;i++){
-  var href=links[i].href.split('?')[0];
-  var m=href.match(/chapter[-/]([\d.]+)/i);
-  if(!m||seen[href])continue;
-  seen[href]=1;
-  out.push({title:'Chapter '+m[1],url:href,n:parseFloat(m[1])});
-}
-out.sort(function(a,b){return a.n-b.n;});
-return out.map(function(c){return {title:c.title,url:c.url};});
-""",
-            scriptPages = """
-for(var w=0;w<25&&document.querySelectorAll('img').length<4;w++)
-  await new Promise(function(r){setTimeout(r,400);});
-var seen={},imgs=[];
-var list=document.querySelectorAll('img');
-for(var i=0;i<list.length;i++){
-  var s=list[i].src||list[i].getAttribute('data-src')||'';
-  if(!/^https?:/.test(s)||seen[s])continue;
-  if(/logo|avatar|banner|cover|icon/i.test(s))continue;
-  seen[s]=1;imgs.push(s);
-}
-if(!imgs.length)throw new Error('Reaper chapter images not found');
-return {title:(document.title||'').trim(),images:imgs};
-"""
-        ),
-        Entry(
             id = "catalog-wuxiaworld", name = "WuxiaWorld",
             kind = SourceKind.NOVEL, lang = "en",
             baseUrl = "https://www.wuxiaworld.com/",
             searchUrl = "https://www.wuxiaworld.com/novels",
-            popularUrl = "https://www.wuxiaworld.com/novels",
+            popularUrl = "https://lite.wuxiaworld.com/",
             verified = true,
             note = "Partially verified live; some steps need phone check",
             scriptSearch = """
@@ -451,11 +574,12 @@ return {title:h?(h.innerText||'').trim():(document.title||'').trim(),text:lines.
 """
         ),
         Entry(
-            id = "catalog-novelbin", name = "NovelBin",
+            id = "catalog-novelping", name = "NovelPing",
             kind = SourceKind.NOVEL, lang = "en",
-            baseUrl = "https://novelbin.com/",
-            searchUrl = "https://novelbin.com/search?keyword={query}",
-            popularUrl = "https://novelbin.com/sort/novelbin-popular",
+            baseUrl = "https://novelping.com/",
+            searchUrl = "https://novelping.com/search?keyword={query}",
+            popularUrl = "https://novelping.com/sort/hot",
+            latestUrl = "https://novelping.com/sort/updates",
             verified = true,
             note = "",
             scriptSearch = """
@@ -495,7 +619,7 @@ return out;
 """,
             scriptPages = """
 var root=document.querySelector('#chr-content, .chr-c, #chapter-content');
-if(!root)throw new Error('NovelBin chapter text not found');
+if(!root)throw new Error('NovelPing chapter text not found');
 var lines=[];
 var ps=root.querySelectorAll('p');
 for(var i=0;i<ps.length;i++){var t=(ps[i].innerText||'').trim();if(t)lines.push(t);}

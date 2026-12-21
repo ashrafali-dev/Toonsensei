@@ -22,7 +22,7 @@ const sources = kt('Sources.kt');
 
 // --- store catalog -------------------------------------------------------
 const ids = [...catalog.matchAll(/id = "(catalog-[a-z0-9-]+)"/g)].map((m) => m[1]);
-check('catalog has at least 14 ready-made sources', ids.length >= 14);
+check('catalog has at least 13 ready-made sources (Reaper Scans dead, removed)', ids.length >= 13 && !ids.includes('catalog-reaper-scans'));
 check('catalog ids are unique', new Set(ids).size === ids.length);
 check('catalog has webtoon sources', (catalog.match(/SourceKind\.WEBTOON/g) || []).length >= 5);
 check('catalog has novel sources', (catalog.match(/SourceKind\.NOVEL/g) || []).length >= 5);
@@ -30,7 +30,7 @@ check('catalog marks unverified sources honestly', catalog.includes('Not yet pho
 check('installing copies the script into installed sources',
   catalog.includes('fun toSourceDef()') && extUi.includes('SourceStore.addUserSource(ctx, entry.toSourceDef())'));
 check('store list is shown in Extensions section',
-  extUi.includes('label("AVAILABLE")') && extUi.includes('text = "Install"'));
+  extUi.includes('label("Available")') && extUi.includes('text = "Install"'));
 check('installed sources keep on/off and delete',
   extUi.includes('SourceStore.setEnabled') && extUi.includes('SourceStore.removeUserSource'));
 
@@ -57,7 +57,7 @@ check('download next 10 in book page', extUi.includes('Download next 10 chapters
 check('per-chapter download / saved state',
   extUi.includes('"Saved ✓"') && extUi.includes('ChapterDownloads.downloadRun'));
 check('continue reading uses last-read position',
-  extUi.includes('CONTINUE READING') && sources.includes('lastReadAt') &&
+  extUi.includes('label("Continue reading")') && sources.includes('lastReadAt') &&
   main.includes('entry.lastReadAt = System.currentTimeMillis()'));
 check('background update check is periodic and network-bound',
   job.includes('setPeriodic') && job.includes('NETWORK_TYPE_ANY') && job.includes('setPersisted(true)'));

@@ -222,7 +222,7 @@ return (j.data||[]).map(function(m){
   var cover='',author='';
   (m.relationships||[]).forEach(function(r){
     if(r.type==='cover_art'&&r.attributes&&r.attributes.fileName)
-      cover='https://uploads.mangadex.org/covers/'+m.id+'/'+r.attributes.fileName+'.256.jpg';
+      cover='https://uploads.mangadex.org/covers/'+m.id+'/'+r.attributes.fileName+'.512.jpg';
     if(r.type==='author'&&r.attributes&&r.attributes.name)author=r.attributes.name;
   });
   return {title:pickTitle(m.attributes&&m.attributes.title),
@@ -231,6 +231,8 @@ return (j.data||[]).map(function(m){
 """
 
     // Browse lists: most-followed = Popular, newest chapter = Latest.
+    // One API request per feed, cached 30 min by BrowseFeedLoader, so the
+    // ~5 req/s MangaDex throttle is never approached from Browse.
     // Verified live 2026-12-21 against api.mangadex.org (200, cover_art included).
     const val mangadexPopular = """
 var u='https://api.mangadex.org/manga?limit=30&order[followedCount]=desc'
@@ -242,7 +244,7 @@ return (j.data||[]).map(function(m){
   var cover='',author='';
   (m.relationships||[]).forEach(function(r){
     if(r.type==='cover_art'&&r.attributes&&r.attributes.fileName)
-      cover='https://uploads.mangadex.org/covers/'+m.id+'/'+r.attributes.fileName+'.256.jpg';
+      cover='https://uploads.mangadex.org/covers/'+m.id+'/'+r.attributes.fileName+'.512.jpg';
     if(r.type==='author'&&r.attributes&&r.attributes.name)author=r.attributes.name;
   });
   return {title:pickTitle(m.attributes&&m.attributes.title),
@@ -260,7 +262,7 @@ return (j.data||[]).map(function(m){
   var cover='',author='';
   (m.relationships||[]).forEach(function(r){
     if(r.type==='cover_art'&&r.attributes&&r.attributes.fileName)
-      cover='https://uploads.mangadex.org/covers/'+m.id+'/'+r.attributes.fileName+'.256.jpg';
+      cover='https://uploads.mangadex.org/covers/'+m.id+'/'+r.attributes.fileName+'.512.jpg';
     if(r.type==='author'&&r.attributes&&r.attributes.name)author=r.attributes.name;
   });
   return {title:pickTitle(m.attributes&&m.attributes.title),
@@ -476,7 +478,9 @@ object SourceStore {
             scriptChapters = SourceScripts.novel543Chapters,
             scriptPages = SourceScripts.novel543Pages,
             popularUrl = "https://www.novel543.com/",
+            latestUrl = "https://www.novel543.com/tags/?page=1",
             scriptPopular = SourceScripts.novel543Browse,
+            scriptLatest = SourceScripts.novel543Browse,
             builtin = true
         ),
         SourceDef(
@@ -486,7 +490,7 @@ object SourceStore {
             scriptSearch = SourceScripts.royalRoadSearch,
             scriptChapters = SourceScripts.royalRoadChapters,
             scriptPages = SourceScripts.royalRoadPages,
-            popularUrl = "https://www.royalroad.com/fictions/best-rated",
+            popularUrl = "https://www.royalroad.com/fictions/weekly-popular",
             latestUrl = "https://www.royalroad.com/fictions/latest-updates",
             builtin = true
         ),
