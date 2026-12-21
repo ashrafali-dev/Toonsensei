@@ -76,29 +76,39 @@ internal object BubbleGrouping {
         // OCR boxes often leave a larger vertical gap than the glyph height inside tall Korean webtoon balloons.
         // Production callers also pass outlineBetween() as a veto, so tolerate wider line spacing without
         // blindly chaining two visibly separate balloons together.
-        likelySameBubbleLine(a, b, 1.6f, loose = true) && aligned(a, b) && sharesAlignment(a, b)
+        likelySameBubbleLine(a, b, 1.6f, loose = true) && aligned(a, b) && sharesAlignment(a, b) && !sideNote(a, b) && !isAsidePair(a, b)
 
     /**
-     * Neighbour rule for vertical Japanese columns.
-     *
-     * [likelySameBubbleLine] returns false for every vertical block on purpose (its horizontal rule means
-     * nothing for a column), so a right-to-left Japanese column was never grouped with anything and each of its
-     * lines became a separate bubble. Columns of one sentence either stack in the same column with a small gap,
-     * or stand side by side in descending x order sharing a vertical band.
+     * A whisper / hand-written note beside a bubble: the two blocks sit mostly NEXT to each other (little shared
+     * width) instead of stacked. Lines of one bubble share most of the narrower line's width.
      */
-    fun verticalNeighbour(a: OcrBlock, b: OcrBlock): Boolean {
+    fun sideNote(a: OcrBlock, b: OcrBlock): Boolean {
+        val narrow = minOf(a.w, b.w)
+        if (narrow <= 0f) return false
+        val ov = hOverlap(a, b)
+        if (ov >= narrow * 0.4f) return false
+        val fa = font(a); val fb = font(b)
+        val ratio = if (minOf(fa, fb) > 0f) maxOf(fa, fb) / minOf(fa, fb) else 1f
+        return ov <= 0f || ratio > 1.15f
+    }
+
+    /**
+     * A small whisper / aside placed slightly below and off-centre from a larger main dialogue line.
+     * These boxes can overlap horizontally in OCR geometry even though they are separate captions.
+     * Keep a centred emphasis line in the same bubble: it has little centre offset and tight leading.
+     */
+    fun isAsidePair(a: OcrBlock, b: OcrBlock): Boolean {
+        if (a.vertical || b.vertical) return false
         val fa = font(a); val fb = font(b)
         if (fa <= 0f || fb <= 0f) return false
-        val ratio = fa / fb
-        if (ratio < 0.5f || ratio > 2.0f) return false
-        val scale = maxOf(fa, fb)
-        // Same column, stacked.
-        if (Math.abs(a.cx - b.cx) <= maxOf(a.w, b.w) * 0.7f && gap(a, b) <= scale * 1.4f) return true
-        // Side-by-side columns of one sentence: overlapping vertical band, adjacent in x.
-        val bandA = a.cy - a.h / 2f; val bandB = b.cy - b.h / 2f
-        val bandOverlap = maxOf(0f, minOf(a.cy + a.h / 2f, b.cy + b.h / 2f) - maxOf(bandA, bandB))
-        val adjacentX = Math.abs(a.cx - b.cx) - (a.w + b.w) / 2f
-        return bandOverlap > maxOf(a.h, b.h) * 0.4f && adjacentX <= scale * 2.5f
+        val ratio = maxOf(fa, fb) / minOf(fa, fb)
+        if (ratio < 1.3f) return false
+        val larger = if (fa >= fb) a else b
+        val smaller = if (larger === a) b else a
+        val centreOffset = kotlin.math.abs(larger.cx - smaller.cx)
+        val minimumOffset = maxOf(larger.w, smaller.w) * 0.15f
+        val verticalGap = gap(a, b)
+        return centreOffset > minimumOffset && verticalGap >= minOf(fa, fb) * 0.30f
     }
 
     /**

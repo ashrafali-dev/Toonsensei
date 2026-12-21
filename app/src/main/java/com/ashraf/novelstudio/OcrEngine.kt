@@ -70,6 +70,89 @@ internal object OcrPost {
         return x
     }
 
+    /**
+     * Lines of ONE tilted caption (phone notification, tilted sign) arrive as separate blocks; the "same bubble" tests
+     * all refuse tilted text, so each line was translated alone into its own narrow box. Join lines that carry the
+     * same tilt (within 4 degrees) and sit stacked on each other in the TEXT's own frame. Flat/vertical text is untouched.
+     */
+    fun joinTiltedStacks(blocks: List<OcrBlock>): List<OcrBlock> {
+        if (blocks.size < 2) return blocks
+        val tilted = blocks.indices.filter { i ->
+            val b = blocks[i]
+            !b.vertical && b.w > 0f && b.h > 0f && Math.abs(usableTilt(b.angle)) >= 6f
+        }
+        if (tilted.size < 2) return blocks
+        val parent = IntArray(blocks.size) { it }
+        fun find(x: Int): Int { var r = x; while (parent[r] != r) r = parent[r]; parent[x] = r; return r }
+        fun font(b: OcrBlock) = if (b.fontPx > 0f) b.fontPx else b.h
+        for (ai in tilted.indices) for (bi in ai + 1 until tilted.size) {
+            val a = blocks[tilted[ai]]; val b = blocks[tilted[bi]]
+            val ta = usableTilt(a.angle); val tb = usableTilt(b.angle)
+            if (Math.abs(ta - tb) > 4f) continue
+            val fa = font(a); val fb = font(b)
+            val ratio = fa / fb
+            if (ratio < 0.6f || ratio > 1.7f) continue
+            val m = Math.toRadians(((ta + tb) / 2f).toDouble())
+            val dx = (b.cx - a.cx).toDouble(); val dy = (b.cy - a.cy).toDouble()
+            // Accept whichever sign convention the engine used for the angle.
+            var ok = false
+            for (sgn in intArrayOf(1, -1)) {
+                val th = m * sgn
+                val u = Math.abs(dx * Math.cos(th) + dy * Math.sin(th))      // along the text
+                val v = Math.abs(-dx * Math.sin(th) + dy * Math.cos(th))     // across the lines
+                val gap = v - (a.h + b.h) / 2.0
+                if (u <= Math.max(a.w, b.w) * 0.6 && gap <= Math.max(fa, fb) * 1.0 && gap >= -Math.min(a.h, b.h) * 0.3) { ok = true; break }
+            }
+            if (ok) parent[find(tilted[ai])] = find(tilted[bi])
+        }
+        val groups = tilted.groupBy { find(it) }.values.filter { it.size in 2..6 }
+        if (groups.isEmpty()) return blocks
+        val drop = HashSet<Int>()
+        val added = ArrayList<OcrBlock>()
+        for (g in groups) {
+            val ms = g.map { blocks[it] }
+            val ang = ms.map { usableTilt(it.angle) }.average().toFloat()
+            val m = Math.toRadians(ang.toDouble())
+            var best: List<Triple<Double, Double, OcrBlock>>? = null
+            var bestSpread = Double.MAX_VALUE
+            for (sgn in intArrayOf(1, -1)) {
+                val th = m * sgn
+                val pts = ms.map { b ->
+                    Triple(b.cx * Math.cos(th) + b.cy * Math.sin(th), -b.cx * Math.sin(th) + b.cy * Math.cos(th), b)
+                }
+                val spread = (pts.maxOf { it.first } - pts.minOf { it.first })
+                if (spread < bestSpread) { bestSpread = spread; best = pts }
+            }
+            val pts = best ?: continue
+            val sgnUsed = run {
+                val p1 = ms.map { b -> b.cx * Math.cos(m) + b.cy * Math.sin(m) }
+                if (Math.abs((p1.maxOrNull() ?: 0.0) - (p1.minOrNull() ?: 0.0) - bestSpread) < 1e-6) 1 else -1
+            }
+            val th = m * sgnUsed
+            val u0 = pts.minOf { it.first - it.third.w / 2.0 }; val u1 = pts.maxOf { it.first + it.third.w / 2.0 }
+            val v0 = pts.minOf { it.second - it.third.h / 2.0 }; val v1 = pts.maxOf { it.second + it.third.h / 2.0 }
+            val uc = (u0 + u1) / 2.0; val vc = (v0 + v1) / 2.0
+            val cx = (uc * Math.cos(th) - vc * Math.sin(th)).toFloat()
+            val cy = (uc * Math.sin(th) + vc * Math.cos(th)).toFloat()
+            val ordered = pts.sortedBy { it.second }.map { it.third }
+            val fonts = ordered.map { font(it) }.sorted()
+            val text = ordered.joinToString(" ") { it.text.replace('\n', ' ').trim() }.trim()
+            if (text.isBlank()) continue
+            added.add(OcrBlock(
+                text = text, top = (cy - (v1 - v0).toFloat() / 2f).toInt(), left = (cx - (u1 - u0).toFloat() / 2f).toInt(),
+                cx = cx, cy = cy, w = (u1 - u0).toFloat(), h = (v1 - v0).toFloat(), angle = ang,
+                fontPx = fonts[fonts.size / 2], vertical = false,
+                confidence = ordered.minOf { it.confidence }, observations = ordered.sumOf { it.observations }
+            ))
+            drop.addAll(g)
+        }
+        if (drop.isEmpty()) return blocks
+        val out = ArrayList<OcrBlock>()
+        for (i in blocks.indices) if (i !in drop) out.add(blocks[i])
+        out.addAll(added)
+        return out.sortedWith(compareBy({ it.cy }, { it.cx }))
+    }
+
     fun usableTilt(a: Float): Float {
         val f = foldAngle(a)
         return if (Math.abs(f) <= MAX_TILT) f else 0f
@@ -194,7 +277,7 @@ internal object OcrPost {
      * Blocks that sit right under each other, overlap horizontally and have the same text size and
      * tilt are one sentence: join them into one block.
      */
-    fun mergeNeighbours(blocks: List<OcrBlock>, image: Bitmap? = null): List<OcrBlock> {
+    fun mergeNeighbours(blocks: List<OcrBlock>, image: Bitmap? = null, verticalOnly: Boolean = false): List<OcrBlock> {
         if (blocks.size < 2) return blocks
         val work = ArrayList(blocks.sortedWith(compareBy({ it.cy }, { it.cx })))
         // outlineBetween() samples pixels (slow). The loop restarts after every merge, so remember which
@@ -207,6 +290,7 @@ internal object OcrPost {
                 for (j in i + 1 until work.size) {
                     val a = work[i]; val b = work[j]
                     if (vetoed[a]?.containsKey(b) == true) continue
+                    if (verticalOnly && (!a.vertical || !b.vertical)) continue
                     if (!joinable(a, b)) continue
                     // NEVER join two lines across a third block that sits between them. That is exactly how the
                     // middle line of a 3-line bubble vanished: top+bottom were fused, the middle one stayed
@@ -214,7 +298,7 @@ internal object OcrPost {
                     if (hasBlockBetween(work, a, b)) continue
                     // Two stacked speech bubbles are close enough to look like one paragraph by geometry alone.
                     // If the picture shows a bubble outline / artwork between the two texts they are separate.
-                    if (image != null && !a.vertical && outlineBetween(image, a, b)) {
+                    if (image != null && !a.vertical && outlineBetween(image, a, b, work)) {
                         vetoed.getOrPut(a) { java.util.IdentityHashMap() }[b] = true
                         continue
                     }
@@ -235,7 +319,7 @@ internal object OcrPost {
      * strip differs from the strip's own typical brightness. Returns false (= keep the geometry decision)
      * whenever the strip cannot be sampled.
      */
-    fun outlineBetween(img: Bitmap, a: OcrBlock, b: OcrBlock): Boolean {
+    fun outlineBetween(img: Bitmap, a: OcrBlock, b: OcrBlock, others: List<OcrBlock> = emptyList()): Boolean {
         try {
             val top = if (a.cy <= b.cy) a else b
             val bot = if (top === a) b else a
@@ -283,6 +367,66 @@ internal object OcrPost {
                 }
                 if (n >= 6 && off * 100 >= n * 60) return true
                 y++
+            }
+            // No straight dark row: curved / touching outlines are found by walking the fill (flood fill).
+            return ScanMode.closedOff(img, a, b, others)
+        } catch (_: Exception) {
+            return false
+        }
+    }
+
+    /**
+     * Walks the straight line between the centres of two text blocks and reports whether a thin outline (a bubble
+     * border) crosses it OUTSIDE every recognised text box. Lines of one bubble only have bubble fill between them; a
+     * whisper / note written beside or under a bubble is separated from it by the bubble's outline, even when the two
+     * boxes touch or the detector's rectangle around the bubble also covers the note.
+     * Returns false (= keep the geometry decision) whenever the path cannot be sampled reliably.
+     */
+    fun outlineCrossing(img: Bitmap, a: OcrBlock, b: OcrBlock, all: List<OcrBlock>): Boolean {
+        try {
+            val dx = b.cx - a.cx
+            val dy = b.cy - a.cy
+            val dist = Math.hypot(dx.toDouble(), dy.toDouble()).toFloat()
+            if (dist < 16f) return false
+            val fa = if (a.fontPx > 0f) a.fontPx else Math.min(a.w, a.h)
+            val fb = if (b.fontPx > 0f) b.fontPx else Math.min(b.w, b.h)
+            val font = Math.max(8f, Math.max(fa, fb))
+            val infl = font * 0.30f
+            val steps = (dist / 2f).toInt().coerceIn(10, 500)
+            val lum = IntArray(steps + 1) { -1 }          // -1 = inside a text box (not evidence)
+            for (s in 0..steps) {
+                val t = s.toFloat() / steps
+                val x = a.cx + dx * t
+                val y = a.cy + dy * t
+                var inText = false
+                for (c in all) {
+                    if (x >= c.cx - c.w / 2f - infl && x <= c.cx + c.w / 2f + infl &&
+                        y >= c.cy - c.h / 2f - infl && y <= c.cy + c.h / 2f + infl) { inText = true; break }
+                }
+                if (inText) continue
+                val xi = x.toInt()
+                val yi = y.toInt()
+                if (xi < 0 || yi < 0 || xi >= img.width || yi >= img.height) continue
+                lum[s] = luma(img.getPixel(xi, yi))
+            }
+            val free = lum.filter { it >= 0 }
+            if (free.size < 8) return false
+            val med = free.sorted()[free.size / 2]
+            val stepPx = dist / steps
+            val maxRun = Math.max(2, Math.ceil((font * 0.40f / stepPx).toDouble()).toInt())
+            var s = 0
+            while (s <= steps) {
+                if (lum[s] < 0 || Math.abs(lum[s] - med) <= 70) { s++; continue }
+                var e = s
+                while (e + 1 <= steps && lum[e + 1] >= 0 && Math.abs(lum[e + 1] - med) > 70) e++
+                val run = e - s + 1
+                // background on BOTH sides inside the same free stretch (not the edge of a text box)
+                var before = 0; var k = s - 1
+                while (k >= 0 && lum[k] >= 0 && Math.abs(lum[k] - med) <= 70 && before < 3) { before++; k-- }
+                var after = 0; k = e + 1
+                while (k <= steps && lum[k] >= 0 && Math.abs(lum[k] - med) <= 70 && after < 3) { after++; k++ }
+                if (run <= maxRun && before >= 2 && after >= 2) return true
+                s = e + 1
             }
             return false
         } catch (_: Exception) {
@@ -335,6 +479,7 @@ internal object OcrPost {
     private fun joinable(a: OcrBlock, b: OcrBlock): Boolean {
         if (a.vertical != b.vertical) return false
         if (a.vertical) return joinableColumns(a, b)
+        if (BubbleGrouping.isAsidePair(a, b)) return false
         if (Math.abs(a.angle) >= 6f || Math.abs(b.angle) >= 6f) return false   // clearly tilted text stays as it is
         val fa = if (a.fontPx > 0f) a.fontPx else a.h
         val fb = if (b.fontPx > 0f) b.fontPx else b.h

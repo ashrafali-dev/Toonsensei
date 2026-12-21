@@ -120,6 +120,14 @@ internal object Engine2Bridge {
         val t0 = android.os.SystemClock.elapsedRealtime()
         return try {
             val result = synchronized(this) { engine(context).processPage(bmp, lang) }
+            // Partial read = no claim on the slice: if the detector saw writing
+            // that OCR could not read, returning true would silently drop those
+            // bubbles. Fall back to the restored Scan/Live engine for the slice.
+            val unread = result.regions.count { it.sourceText.isBlank() }
+            if (unread > 0) {
+                OcrDiag.log("ENGINE2", "partial read: $unread of ${result.regions.size} regions unread, old engine fallback")
+                return false
+            }
             val added = ArrayList<Pair<String, WmBubble>>()
             for (r in result.regions) {
                 val text = r.sourceText.trim()

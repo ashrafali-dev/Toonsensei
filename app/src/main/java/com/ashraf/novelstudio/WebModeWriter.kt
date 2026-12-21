@@ -96,6 +96,8 @@ internal object WebModeWriter {
     var textLayer=document.createElement('div'); textLayer.id='__ns_wm_text_layer';
     textLayer.style.cssText='position:absolute;left:0;top:0;width:0;height:0;overflow:visible;pointer-events:none;z-index:2;';
     w.appendChild(textLayer);
+    // Per-source cleaned-image URLs are passed once, not repeated in every bubble item (important for low-memory phones).
+    var cleanSources=__CLEAN_SOURCES__||Object.create(null);
     var cleanImgs=Object.create(null);
     var holes=Object.create(null);   // per picture: rectangles (image fractions) where the ORIGINAL must show through
     function ensureCleanImage(im,s,url,r,o0){
@@ -107,7 +109,16 @@ internal object WebModeWriter {
           +'object-fit:fill;pointer-events:none;user-select:none;margin:0;padding:0;border:0;z-index:0;';
         cleanLayer.appendChild(ci);entry=cleanImgs[key]={el:ci,url:''};
       }
-      if(entry.url!==url){entry.url=url;entry.el.src=url;}
+      if(!entry.hooked){
+        entry.hooked=true;
+        // The cover boxes of a bubble whose lettering was "erased in the cleaned picture" stay visible until that picture
+        // has really loaded: a slow / failed / evicted clean image used to leave the ORIGINAL lettering showing under
+        // the translation with no cover at all (the "text appears but nothing behind it, sometimes" bug).
+        entry.el.addEventListener('load',function(){entry.loaded=true;try{forceNext=true;sched();}catch(e){}});
+        entry.el.addEventListener('error',function(){entry.loaded=false;});
+      }
+      if(entry.url!==url){entry.url=url;entry.loaded=false;entry.el.src=url;}
+      if(entry.el.complete&&entry.el.naturalWidth>0)entry.loaded=true;
       var x=ABS?(r.left-o0.left):r.left,y=ABS?(r.top-o0.top):r.top;
       entry.el.style.width=r.width+'px';entry.el.style.height=r.height+'px';
       var hl=holes[key];
@@ -128,8 +139,7 @@ internal object WebModeWriter {
       if(it.hole){var hk=norm(it.s);(holes[hk]=holes[hk]||[]);for(var hq=0;hq<it.r.length;hq++)holes[hk].push(it.r[hq]);continue;}
       var b=document.createElement('div'); b.className='__ns_b';
       b.setAttribute('data-s',it.s);
-      if(it.rq===1)b.setAttribute('data-rq','1');
-      b.setAttribute('data-cl',it.cl||'');
+      b.setAttribute('data-cl',it.cl?'1':'');
       // Erased in place (canvas panel): the old lettering is already gone from the page pixels, so no cover box.
       b.setAttribute('data-er',it.er?'1':'');
       b.setAttribute('data-bg',it.bg);
@@ -137,15 +147,10 @@ internal object WebModeWriter {
       b.setAttribute('data-g',[it.cx,it.cy,it.w,it.h,it.a,it.f].join(','));
       // Largest rectangle INSIDE the speech bubble (fractions of the cover box: left,top,right,bottom margins).
       if(it.tb&&it.tb.length===4)b.setAttribute('data-tb',it.tb.join(','));
-      // Conservative interior bands from the detector/pixel mask. The fitter may use more of the balloon only
-      // when every measured text line remains inside these real shape bands.
-      if(it.cv&&it.cv.length>=4)b.setAttribute('data-cv',it.cv.join(','));
-      // Model-mask geometry is a fixed shape; the shape-aware fitter below proves any wider layout stays inside it.
-      if(it.mf)b.setAttribute('data-mf','1');
       // This element is text-only. Opaque bubble fills are rendered separately in coverLayer.
-      // overflow:hidden is what keeps a long translation inside its mask. fit() still shrinks the font to
-      // avoid clipping, so this is a hard backstop rather than the normal path.
-      b.style.cssText='position:absolute;left:0;top:0;display:none;box-sizing:border-box;overflow:hidden;'
+      // overflow stays VISIBLE: a long translation in a narrow (vertical Japanese) bubble used to be clipped by the box
+      // edge. fit() shrinks / widens first; if a last line still does not fit it is shown, never cut.
+      b.style.cssText='position:absolute;left:0;top:0;display:none;box-sizing:border-box;overflow:visible;'
         +'align-items:center;justify-content:center;padding:3px;pointer-events:none;will-change:transform;'
         +'background:transparent;color:'+it.fg+';font-family:'+fam+';font-weight:600;border-radius:0;box-shadow:none;';
       var t=document.createElement('div'); t.textContent=it.t;
@@ -153,7 +158,7 @@ internal object WebModeWriter {
       // OCR bubble bounds can be slightly smaller than the speech bubble, so fit() below
       // measures both axes and shrinks the text instead of letting it spill outside.
       t.style.cssText='display:block;box-sizing:border-box;width:100%;max-width:100%;min-width:0;'
-        +'text-align:center;line-height:1.25;white-space:normal;word-break:normal;overflow-wrap:normal;'
+        +'text-align:center;line-height:1.25;white-space:normal;word-break:break-word;overflow-wrap:break-word;'
         // Bengali vowel signs (ি ী ু ৃ ে ৈ) stick out above and below the line box; room for them
         // stops them being clipped by the box edge or by the gradient's background-clip.
         +'padding:0.16em 0.1em;'
@@ -175,14 +180,15 @@ internal object WebModeWriter {
       }
       b.appendChild(t);
       var cover=null;
-      // Soft/free text lies on illustration. If the pixel cleaner did not prove a safe inpaint, do NOT
-      // paint a sampled flat-colour rectangle over the art; the original glyph may remain, but the artwork
-      // stays intact until AI inpainting succeeds.
-      if(!it.cl&&!it.er && !it.sf){
+      var hasCv=!!(it.cv&&it.cv.length>=4);
+      // Restore the speech-bubble silhouette from the detector's mask rectangles. These are local cover shapes,
+      // not text-removal pixels: the cleaner below still erases only the detected glyph mask and its small margin.
+      // If no reliable silhouette exists, use the small OCR-box cover as a conservative fallback.
+      if(!it.er){
         cover=document.createElement('div');cover.className='__ns_cover';
         cover.style.cssText='position:absolute;left:0;top:0;display:none;box-sizing:border-box;overflow:visible;'
-          +'pointer-events:none;will-change:transform;background:'+((it.cv&&it.cv.length>=4)?'transparent':it.bg)+';';
-        if(it.cv&&it.cv.length>=4){
+          +'pointer-events:none;will-change:transform;background:'+(hasCv?'transparent':it.bg)+';';
+        if(hasCv){
           for(var ci=0;ci+3<it.cv.length;ci+=4){
             var cd=document.createElement('div');cd.className='__ns_cv';
             cd.style.cssText='position:absolute;pointer-events:none;margin:0;padding:0;left:'+(it.cv[ci]*100)+'%;top:'+(it.cv[ci+1]*100)+'%;'
@@ -193,6 +199,7 @@ internal object WebModeWriter {
           cover.style.borderRadius=it.sf?'12px':'4px';
           cover.style.boxShadow=it.sf?'0 0 7px 5px '+it.bg:'0 0 0 3px '+it.bg;
         }
+        cover.__nsWaitClean=!!it.cl&&!hasCv;
         coverLayer.appendChild(cover);
       }
       b.__nsCover=cover;
@@ -393,27 +400,7 @@ internal object WebModeWriter {
       if(!t)return 0;
       var boxW=b.clientWidth,boxH=b.clientHeight;
       if(boxW<8||boxH<8)return boxH;
-      // Shape-fit may let the text extend beyond the old OCR box, but only inside measured balloon bands.
-      // Reset on every new measurement so a resize can never inherit a stale visible-overflow state.
-      b.__nsShapeFitApplied=false;b.style.overflow='hidden';
       var availW=Math.max(8,boxW*0.88),availH=Math.max(8,boxH*0.86),hasTb=false,cW=boxW,cH=boxH;
-      var maskLock=b.getAttribute('data-mf')==='1';
-      function fitInsideMask(startPx){
-        t.style.overflowWrap='normal';t.style.wordBreak='normal';
-        var px=Math.max(0.5,Number(startPx)||0.5),inside=false;
-        for(var mi=0;mi<84;mi++){
-          t.style.fontSize=px+'px';
-          if(fits()){inside=true;break;}
-          if(px<=0.5)break;
-          px=Math.max(0.5,px*0.9);
-        }
-        t.style.fontSize=px+'px';
-        // Never silently chop a translation after exhausting every safe font size. Prefer visible overflow
-        // to clipping Bengali conjuncts or the final Japanese/Korean/Latin words; a measured shape-fit still
-        // takes priority, and the localized fallback card keeps this exceptional case legible.
-        if(inside){t.style.overflow='hidden';}
-        else{t.style.overflow='visible';b.style.overflow='visible';b.__nsShapeFitApplied=false;}
-      }
       var tbs=b.getAttribute('data-tb');
       if(tbs){
         var q=tbs.split(','),pl=q[0]*boxW,pt=q[1]*boxH,pr=q[2]*boxW,pb=q[3]*boxH;
@@ -426,129 +413,27 @@ internal object WebModeWriter {
       if(!hasTb)b.style.padding='3px';
       t.style.width=availW+'px';t.style.maxWidth=availW+'px';t.style.minWidth='0';
       t.style.height='auto';t.style.maxHeight='none';t.style.boxSizing='border-box';t.style.margin='0 auto';
-      t.style.whiteSpace='normal';t.style.maxBlockSize='none';t.style.wordBreak='normal';t.style.overflowWrap='normal';
+      t.style.whiteSpace='normal';t.style.maxBlockSize='none';
+      // Words stay whole: with break-word a narrow box (tall Japanese bubble) printed one syllable per line. A word wider
+      // than the box now makes the FONT smaller (or the box wider) instead.
+      t.style.wordBreak='normal';t.style.overflowWrap='normal';
       t.style.flex='none';   // a flex item would shrink to the narrow box and report a wrong, too tall size while we measure
       // Keep the whole string. There is no ellipsis or line cap; shrink to sub-pixel sizes only
       // as a last resort, then request a taller geometry instead of clipping the final lines.
       var cap=Number(maxPx);if(!isFinite(cap)||cap<2)cap=4;
-      var lo=0.5,hi=Math.max(lo,hasTb?cap*1.35:cap),best=lo,fitCap=hi;
+      var lo=0.5,hi=Math.max(lo,hasTb?cap*1.35:cap),best=lo;
       // A readable floor: below it the box grows (sideways first, then taller) instead of the font shrinking further.
-      var floorPx=maskLock?Math.max(3,Math.min(cap*0.5,hi)):Math.max(6,Math.min(cap*0.62,hi));
+      var floorPx=Math.max(6,Math.min(cap*0.62,hi));
       function fits(){
         var r=t.getBoundingClientRect();
         return r.height<=availH+0.5&&t.scrollHeight<=availH+1&&
           t.scrollWidth<=t.clientWidth+1&&r.width<=availW+1;
       }
-      // Text may use a wider part of an irregular balloon than the single largest safe rectangle,
-      // but only when the actual glyph line boxes are proven to sit inside the detector's interior bands.
-      // This is script-neutral: it measures the rendered text, not Japanese/Korean/English source labels.
-      function lineRects(){
-        try{
-          var rg=document.createRange();rg.selectNodeContents(t);
-          var rs=rg.getClientRects(),out=[];
-          for(var ri=0;ri<rs.length;ri++){
-            var q=rs[ri];
-            if(q&&q.width>0.35&&q.height>0.35)out.push({left:q.left,right:q.right,top:q.top,bottom:q.bottom,width:q.width,height:q.height});
-          }
-          return out;
-        }catch(e){return [];}
-      }
-      function renderedLineCount(){
-        var rs=lineRects(),ys=[];
-        for(var ri=0;ri<rs.length;ri++){
-          var cy=(rs[ri].top+rs[ri].bottom)/2,found=false;
-          for(var yi=0;yi<ys.length;yi++)if(Math.abs(ys[yi]-cy)<=Math.max(2,rs[ri].height*0.28)){found=true;break;}
-          if(!found)ys.push(cy);
-        }
-        return ys.length;
-      }
-      function staysInsideDetectedShape(){
-        var bands=b.__nsSafeBandsPx,rs=lineRects();
-        if(!bands||!bands.length||!rs.length)return false;
-        for(var ri=0;ri<rs.length;ri++){
-          var q=rs[ri],pad=Math.min(1.1,Math.max(0.25,q.height*0.06));
-          var y0=q.top+pad,y1=q.bottom-pad;
-          if(y1<y0){var mid=(q.top+q.bottom)/2;y0=mid;y1=mid;}
-          for(var si=0;si<5;si++){
-            var y=y0+(y1-y0)*(si+0.5)/5,inside=false;
-            for(var bi=0;bi<bands.length;bi++){
-              var band=bands[bi];
-              if(y>=band[1]+0.15&&y<=band[3]-0.15&&q.left>=band[0]+0.5&&q.right<=band[2]-0.5){inside=true;break;}
-            }
-            if(!inside)return false;
-          }
-        }
-        return true;
-      }
-      function fitWithinShape(preferWide){
-        var bands=b.__nsSafeBandsPx;
-        var shapeCap=Number(b.__nsShapeMaxW),pageW=Number(b.__nsShapePageW);
-        if(!bands||!bands.length||b.__nsShapeFitBlocked||!isFinite(shapeCap)||shapeCap<8)return false;
-        var oldPad=b.style.padding,oldW=availW,oldH=availH,oldTW=t.style.width,
-            oldMW=t.style.maxWidth,oldFS=t.style.fontSize,oldOverflow=t.style.overflow,
-            oldMargin=t.style.margin,oldPosition=t.style.position,oldLeft=t.style.left,oldTransform=t.style.transform;
-        // The parent is the source/cover box, not necessarily the full balloon. Allow a wider child up to
-        // the widest real interior band; every candidate's rendered glyphs are checked against those bands.
-        var upperW=Math.max(8,Math.min(shapeCap,isFinite(pageW)&&pageW>8?pageW-4:shapeCap));
-        var startW=Math.max(8,Math.min(availW,upperW));
-        if(preferWide)startW=Math.min(upperW,Math.max(startW+6,startW*1.16));
-        startW=Math.min(startW,upperW);
-        b.style.padding='3px';
-        // A wider child must remain centred on the original OCR/bubble anchor instead of starting at the
-        // parent's left edge when its width exceeds the old source-text box.
-        t.style.margin='0';t.style.position='relative';t.style.left='50%';t.style.transform='translateX(-50%)';
-        availH=Math.max(8,boxH*0.86);
-        var chosen=null;
-        // This runs on the WebView UI thread. Keep the search bounded: checking every glyph line against every
-        // mask band inside all 108 font/width trials made multi-bubble pages appear stuck after the answer arrived.
-        // Find a box-fitting font cheaply, then perform only a few shape validations while stepping down if needed.
-        for(var wi=0;wi<=4;wi++){
-          var trialW=startW+(upperW-startW)*(wi/4);
-          availW=trialW;
-          t.style.width=trialW+'px';t.style.maxWidth=trialW+'px';t.style.overflow='visible';
-          var loPx=Math.max(1.5,floorPx),hiPx=fitCap,bestPx=0;
-          for(var fi=0;fi<8;fi++){
-            var midPx=(loPx+hiPx)/2;
-            t.style.fontSize=midPx+'px';
-            if(fits()){bestPx=midPx;loPx=midPx;}else hiPx=midPx;
-          }
-          if(bestPx<floorPx)bestPx=floorPx;
-          var validPx=0,trialPx=bestPx;
-          for(var si=0;si<4&&trialPx>=floorPx;si++){
-            t.style.fontSize=trialPx+'px';
-            if(fits()&&staysInsideDetectedShape()){validPx=trialPx;break;}
-            if(trialPx<=floorPx+0.05)break;
-            trialPx=Math.max(floorPx,trialPx*0.88);
-          }
-          // Compare five representative widths, choosing the largest validated font without blocking the reader.
-          if(validPx>=floorPx&&(!chosen||validPx>chosen.px+0.05||
-             (Math.abs(validPx-chosen.px)<=0.05&&trialW<chosen.w)))chosen={w:trialW,px:validPx};
-        }
-        if(chosen){
-          availW=chosen.w;t.style.width=chosen.w+'px';t.style.maxWidth=chosen.w+'px';
-          t.style.fontSize=chosen.px+'px';t.style.overflow='visible';
-          b.style.overflow='visible';b.__nsShapeFitApplied=true;
-          return true;
-        }
-        b.style.padding=oldPad;availW=oldW;availH=oldH;
-        t.style.width=oldTW;t.style.maxWidth=oldMW;t.style.fontSize=oldFS;t.style.overflow=oldOverflow;
-        t.style.margin=oldMargin;t.style.position=oldPosition;t.style.left=oldLeft;t.style.transform=oldTransform;
-        b.style.overflow='hidden';b.__nsShapeFitApplied=false;
-        return false;
-      }
       for(var n=0;n<18;n++){
         var mid=(lo+hi)/2;t.style.fontSize=mid+'px';
         if(fits()){best=mid;lo=mid;}else{hi=mid;}
       }
-      var sourceText=String(t.textContent||'').trim();
-      var shapeWidth=Number(b.__nsShapeMaxW)||boxW;
-      var manyNarrowLines=hasTb&&sourceText.length>=8&&renderedLineCount()>=3&&
-        (cW<boxW*0.78||shapeWidth>cW*1.15);
-      // If the safe rectangle forces a long translation into narrow lines, try wider layouts in the real balloon
-      // interior. This works for all target scripts and never assumes that source and translated text have similar widths.
-      if((best<floorPx||manyNarrowLines)&&fitWithinShape(manyNarrowLines))return boxH;
       if(best<floorPx){
-        if(maskLock){fitInsideMask(best);return boxH;}
         // Even the smallest readable size does not fit: take the free space at the sides.
         // Font size AND the full text length are kept; the box simply becomes wider (bounded by the picture).
         // Prefer ~85% of the original size and widen only as far as that needs; fall back to the floor when even
@@ -596,9 +481,6 @@ internal object WebModeWriter {
       }
       t.style.overflow='visible';
       if(fits())return boxH;
-      // A mask-derived safe rectangle is the hard boundary. Shrink/wrap inside it rather than requesting
-      // a larger box whose new dimensions would push translated text outside the detected balloon.
-      if(maskLock){fitInsideMask(parseFloat(t.style.fontSize)||best);return boxH;}
       // A single long word or very long translation may need more room even at minimum size.
       // Shrink further (words stay whole); if height still does not fit, expand the box and
       // let collision resolution move it sideways on the next frame. The text itself is never cut.
@@ -702,19 +584,7 @@ internal object WebModeWriter {
           var room=(Number.isFinite(RB.freeR)&&Number.isFinite(RB.freeL))?
             2*Math.max(0,Math.min(ocx-RB.freeL,RB.freeR-ocx)):Infinity;
           // Keep the OCR centre fixed. Width can grow for Bengali, but never beyond the lane around that centre.
-          // A very tall, narrow OCR box often represents one vertical Japanese text column, not the usable
-          // width of the speech balloon. If no safe balloon rectangle was found, let a word-wrapped
-          // translation widen inside the available image lane instead of stacking Bengali glyphs.
-          var textValue=String(RB.b.textContent||'');
-          var hasAttrs=RB.b&&typeof RB.b.getAttribute==='function';
-          var unshapedColumn=!RB.rot&&(!hasAttrs||RB.b.getAttribute('data-mf')!=='1')&&
-            // A pixel-derived data-tb is not proof of a usable full bubble shape by itself. If no real
-            // interior bands (data-cv) survived, don't keep Bengali trapped in a narrow vertical-source box.
-            (!hasAttrs||!RB.b.getAttribute('data-tb')||!RB.b.getAttribute('data-cv'))&&
-            RB.ow>0&&RB.oh>=Math.max(80,RB.ow*2.4)&&/\s/.test(textValue);
-          var maxBoxW=unshapedColumn?Math.min(RB.rw*0.72,Math.max(RB.ow*3,Math.min(RB.oh*0.55,RB.rw*0.72))):RB.ow*1.35;
-          RB.wideMaxW=maxBoxW;
-          RB.w=Math.max(8,Math.min(wantW,room,maxBoxW));RB.h=Math.max(RB.oh,Math.min(RB.needH||0,RB.oh*1.8));
+          RB.w=Math.max(8,Math.min(wantW,room,RB.ow*1.35));RB.h=Math.max(RB.oh,Math.min(RB.needH||0,RB.oh*1.8));
           RB.x0=ocx-RB.w/2;RB.x1=ocx+RB.w/2;
           RB.y0=ocy-RB.h/2;RB.y1=ocy+RB.h/2;
         }
@@ -779,10 +649,9 @@ internal object WebModeWriter {
       if(!labelCover){
         labelCover=document.createElement('div');labelCover.className='__ns_label_cover';
         var labelBg=bb.getAttribute('data-bg')||'#fff',labelSfx=bb.getAttribute('data-sf')==='1';
-        var unresolvedArt=labelSfx&&!bb.getAttribute('data-cl')&&bb.getAttribute('data-er')!=='1';
         labelCover.style.cssText='position:absolute;left:0;top:0;display:none;box-sizing:border-box;overflow:visible;'
-          +'pointer-events:none;will-change:transform;background:'+labelBg+';border-radius:'+(unresolvedArt?'4px':(labelSfx?'12px':'4px'))+';'
-          +'box-shadow:'+(unresolvedArt?'0 0 0 2px '+labelBg:(labelSfx?'0 0 7px 5px '+labelBg:'0 0 0 3px '+labelBg))+';';
+          +'pointer-events:none;will-change:transform;background:'+labelBg+';border-radius:'+(labelSfx?'12px':'4px')+';'
+          +'box-shadow:'+(labelSfx?'0 0 7px 5px '+labelBg:'0 0 0 3px '+labelBg)+';';
         coverLayer.appendChild(labelCover);bb.__nsLabelCover=labelCover;
       }
       return labelCover;
@@ -801,20 +670,10 @@ internal object WebModeWriter {
         var tr=t.getBoundingClientRect(),br=R.b.getBoundingClientRect();
         var th=Math.max(tr.height,t.scrollHeight),tw=Math.max(tr.width,t.scrollWidth);
         var bh=R.y1-R.y0,bw=R.x1-R.x0;
-        if(!R.rot&&(th>bh+1.5||(tw>bw+1.5&&!R.b.__nsShapeFitApplied))){
+        if(!R.rot&&(th>bh+1.5||tw>bw+1.5)){
           overflow++;
-          if(R.b.getAttribute('data-mf')==='1'){
-            // Shape-fit text may be wider than the old OCR box, but it has been checked against the balloon's real bands.
-            // If the height alone overflows, shrink only for height; never undo a valid wider shape layout.
-            var lockedFs=parseFloat(t.style.fontSize)||6;
-            var lockedScale=R.b.__nsShapeFitApplied
-              ? Math.min(0.92,(bh-2)/Math.max(1,th))
-              : Math.min(0.92,(bw-2)/Math.max(1,tw),(bh-2)/Math.max(1,th));
-            if(lockedFs>2.5&&lockedScale<0.995)t.style.fontSize=Math.max(2.5,lockedFs*lockedScale*0.96)+'px';
-          }else{
-            var ratio=Math.min(1.8,(th/0.86+4)/Math.max(1,R.oh));
-            if(th>bh+1.5&&ratio>(Number(R.b.__nsReqHRatio)||0)+0.005){R.b.__nsReqHRatio=ratio;need=true;}
-          }
+          var ratio=Math.min(1.8,(th/0.86+4)/Math.max(1,R.oh));
+          if(th>bh+1.5&&ratio>(Number(R.b.__nsReqHRatio)||0)+0.005){R.b.__nsReqHRatio=ratio;need=true;}
         }
         // the real ink area of the lines (the text block itself can be wider than its last line)
         var ink=tr;try{var rg=document.createRange();rg.selectNodeContents(t);var ib=rg.getBoundingClientRect();if(ib&&ib.width>0&&ib.height>0)ink=ib;}catch(e){}
@@ -840,11 +699,7 @@ internal object WebModeWriter {
       // Cards for text that sits away from its own bubble: exactly the size of the lettering plus a little margin.
       for(var i=0;i<vis.length;i++){
         var R=vis[i].R,bb=R.b;
-        // If original lettering on artwork was NOT cleaned, always give its translation a tight text-sized
-        // opaque card. This hides source glyphs directly underneath the translation without painting the whole
-        // balloon; cards are measured from rendered glyphs, so the background can never clip the text itself.
-        var unresolvedArt=bb.getAttribute('data-sf')==='1'&&!bb.getAttribute('data-cl')&&bb.getAttribute('data-er')!=='1';
-        if((bb.getAttribute('data-moved')!=='1'&&!bb.__nsPushed&&!unresolvedArt)||R.rot||bb.getAttribute('data-cl')||bb.getAttribute('data-er')){if(bb.__nsLabelCover&&bb.__nsLabelCover.style.display!=='none')bb.__nsLabelCover.style.display='none';continue;}
+        if((bb.getAttribute('data-moved')!=='1'&&!bb.__nsPushed)||R.rot||bb.getAttribute('data-cl')||bb.getAttribute('data-er')){if(bb.__nsLabelCover&&bb.__nsLabelCover.style.display!=='none')bb.__nsLabelCover.style.display='none';continue;}
         var pad=Math.max(3,Math.min(8,R.inkH*0.15));
         var lc=ensureLabelCover(bb),cx=vis[i].l-orgX-pad,cy=vis[i].t-orgY-pad,cwid=vis[i].r-vis[i].l+2*pad,chei=vis[i].b-vis[i].t+2*pad;
         var lk='t'+Math.round(cx)+','+Math.round(cy)+','+Math.round(cwid)+','+Math.round(chei);
@@ -852,9 +707,7 @@ internal object WebModeWriter {
           lc.style.transform='translate3d('+cx+'px,'+cy+'px,0)';}
         lc.style.display='block';
       }
-      var rqNodes=w.querySelectorAll('.__ns_b[data-rq="1"]'),rqVisible=0;
-      for(var rqi=0;rqi<vis.length;rqi++)if(vis[rqi].R.b.getAttribute('data-rq')==='1')rqVisible++;
-      window.__nsLayoutReport={visible:vis.length,requiredVisible:rqVisible,requiredTotal:rqNodes.length,overflow:overflow,overlaps:overlaps,pushed:pushed,t:Date.now()};
+      window.__nsLayoutReport={visible:vis.length,overflow:overflow,overlaps:overlaps,pushed:pushed,t:Date.now()};
       return need;
     }
     function layout(){
@@ -906,27 +759,10 @@ internal object WebModeWriter {
         if(!im){if(b.style.display!=='none')b.style.display='none';if(b.__nsCover&&b.__nsCover.style.display!=='none')b.__nsCover.style.display='none';continue;}
         var r=im.getBoundingClientRect();
         if(r.width<8){if(b.style.display!=='none')b.style.display='none';if(b.__nsCover&&b.__nsCover.style.display!=='none')b.__nsCover.style.display='none';continue;}
-        // Map the same safe interior bands used to erase the source lettering into live viewport pixels.
-        // Geometry is refreshed with the image on every layout pass, including responsive resize/scroll.
-        var g=b.getAttribute('data-g').split(',');
-        var gx=Number(g[0]),gy=Number(g[1]),gw=Number(g[2]),gh=Number(g[3]);
-        // data-cv entries are fractions of THIS bubble's cover box (bubbleScript converts from page fractions).
-        // Do not map them from the page origin: doing so shifted the mask-check bands away from the actual balloon,
-        // rejecting valid wide layouts and forcing target text back into the narrow source-text rectangle.
-        var cvRaw=b.getAttribute('data-cv'),cvNums=cvRaw?cvRaw.split(','):[],safeBands=[],shapeMaxW=0;
-        for(var cvi=0;cvi+3<cvNums.length;cvi+=4){
-          var cl=Number(cvNums[cvi]),ct=Number(cvNums[cvi+1]),cr=Number(cvNums[cvi+2]),cb=Number(cvNums[cvi+3]);
-          if(!isFinite(cl)||!isFinite(ct)||!isFinite(cr)||!isFinite(cb)||cr<=cl||cb<=ct)continue;
-          var band=[r.left+(gx-gw/2+cl*gw)*r.width,
-                    r.top+(gy-gh/2+ct*gh)*r.height,
-                    r.left+(gx-gw/2+cr*gw)*r.width,
-                    r.top+(gy-gh/2+cb*gh)*r.height];
-          safeBands.push(band);shapeMaxW=Math.max(shapeMaxW,band[2]-band[0]);
-        }
-        b.__nsSafeBandsPx=safeBands;b.__nsShapeMaxW=shapeMaxW;b.__nsShapePageW=r.width;
         // Keep original DOM nodes intact so srcset, lazy loading and site click handlers keep working.
-        var cleanUrl=b.getAttribute('data-cl');
+        var cleanUrl=b.getAttribute('data-cl')?cleanSources[norm(b.getAttribute('data-s'))]||'':'';
         if(cleanUrl)ensureCleanImage(im,b.getAttribute('data-s'),cleanUrl,r,o);
+        var g=b.getAttribute('data-g').split(',');
         var bw=g[2]*r.width,bh=g[3]*r.height;
         var vx=r.left+g[0]*r.width,vy=r.top+g[1]*r.height;       // centre in the viewport
         var near=!(vy+bh/2<-MARGIN||vy-bh/2>vh+MARGIN);
@@ -947,7 +783,6 @@ internal object WebModeWriter {
           var R=L[n],bb=R.b,gg=R.g;
           if(R.hidden){if(bb.style.display!=='none')bb.style.display='none';if(bb.__nsCover)bb.__nsCover.style.display='none';continue;}
           bb.__nsPushed=false;
-          bb.__nsShapeFitBlocked=!!R.grp||bb.getAttribute('data-moved')==='1';
           var cw=R.x1-R.x0,ch=R.y1-R.y0;
           var key=Math.round(R.x0)+','+Math.round(R.y0)+','+Math.round(cw)+','+Math.round(ch);
           var keyChanged=bb.getAttribute('data-k')!==key;
@@ -969,7 +804,9 @@ internal object WebModeWriter {
               cover.setAttribute('data-k',ck);cover.style.width=R.ow+'px';cover.style.height=R.oh+'px';
               cover.style.transform='translate3d('+R.ox0+'px,'+R.oy0+'px,0)'+(R.angle?' rotate('+R.angle+'deg)':'');
             }
-            if(cover.style.display!=='block')cover.style.display='block';
+            var wantCover='block';
+            if(cover.__nsWaitClean){var ce=cleanImgs[norm(R.s)];if(ce&&ce.loaded)wantCover='none';}
+            if(cover.style.display!==wantCover)cover.style.display=wantCover;
           }
           // If the text moved away from its source bubble, retain the source cover AND add a
           // matching card under the relocated text so it stays readable over artwork.
@@ -984,8 +821,7 @@ internal object WebModeWriter {
             bb.setAttribute('data-sz',sz);bb.setAttribute('data-fw',fw);
             // A box that shares its row with neighbours may not take more width than the row gave it.
             var roomW=(Number.isFinite(R.freeR)&&Number.isFinite(R.freeL))?R.freeR-R.freeL-2:R.rw-4;
-            var wideCap=Number(R.wideMaxW)||R.ow*1.35;
-            bb.__nsMaxW=R.grp?Math.max(8,cw):Math.max(R.ow,Math.min(wideCap,roomW));
+            bb.__nsMaxW=R.grp?Math.max(8,cw):Math.max(R.ow,Math.min(R.ow*1.35,roomW));
             bb.__nsMaxH=R.oh*1.8;
             if(cw<R.ow)bb.__nsMaxW=Math.max(8,cw);   // a box that had to be narrowed must not be re-widened by the text
             var prevW=Number(bb.__nsReqWRatio)||0;
@@ -1337,8 +1173,6 @@ internal object WebModeWriter {
         });
       }
     }catch(e){}
-    var lr=window.__nsLayoutReport;
-    if(lr&&lr.requiredTotal>0&&lr.requiredVisible<lr.requiredTotal)return 'pending';
     return 'ok';
   }catch(e){return 'err:'+e;}
 })(__ITEMS__,__SOURCES__,__FONT__,__PID__)
@@ -1377,13 +1211,7 @@ internal object WebModeWriter {
      * Draws each translated paragraph on the spot of its original text. [translated] is index-aligned
      * with [WebModeLayout.bubbles]; a null/blank entry leaves that bubble's original text untouched.
      */
-    fun bubbleScript(
-        layout: WebModeLayout,
-        translated: List<String?>,
-        font: String,
-        pageId: String,
-        requiredBubbleKeys: Set<String> = emptySet()
-    ): String {
+    fun bubbleScript(layout: WebModeLayout, translated: List<String?>, font: String, pageId: String): String {
         val arr = JSONArray()
         // The cleaner records exactly which bubbles it erased (flat and artwork alike). The cleaned image is
         // shown only if every ERASED bubble of that image has a translation; otherwise the original <img>
@@ -1449,17 +1277,6 @@ internal object WebModeWriter {
                 .put("cx", r5(b.cx)).put("cy", r5(b.cy)).put("w", r5(b.w)).put("h", r5(b.h))
                 .put("a", r5(b.angle)).put("f", r5(b.font))
                 .apply {
-                    if (b.cv.size >= 4 && b.w > 0f && b.h > 0f) {
-                        val bl = b.cx - b.w / 2f; val bt = b.cy - b.h / 2f
-                        val ja = JSONArray()
-                        var q = 0
-                        while (q + 3 < b.cv.size) {
-                            ja.put(r5((b.cv[q] - bl) / b.w)).put(r5((b.cv[q + 1] - bt) / b.h))
-                                .put(r5((b.cv[q + 2] - bl) / b.w)).put(r5((b.cv[q + 3] - bt) / b.h))
-                            q += 4
-                        }
-                        put("cv", ja)
-                    }
                     if (b.tbw > 0f && b.tbh > 0f && b.w > 0f && b.h > 0f) {
                         val bl = b.cx - b.w / 2f; val bt = b.cy - b.h / 2f
                         val tl = b.tcx - b.tbw / 2f; val tt = b.tcy - b.tbh / 2f
@@ -1471,34 +1288,56 @@ internal object WebModeWriter {
                                 .put(r5(Math.max(0f, mr))).put(r5(Math.max(0f, mb))))
                     }
                 }
-                .put("mf", b.modelMaskFit)
-                .put("rq", if (t.isNotBlank() && WebModeLayout.bubbleIdentity(b) in requiredBubbleKeys) 1 else 0)
                 .put("bg", css(b.bg)).put("fg", css(b.fg)).put("g2", css(b.fg2)).put("sf", b.soft).put("o", if (b.stroke != 0) css(b.stroke) else "")
-                // Transparent translation only where THIS bubble's old lettering was really erased; a bubble the
-                // cleaner skipped keeps its cover box, so the old text never shows through the translation.
-                .put("cl", if (WebModeTextRemovalCache.isErased(b.src, WebModeTextRemovalCache.bubbleKey(b)))
-                    WebModeTextRemovalCache.urlFor(b.src).orEmpty() else "")
-                // A canvas panel has no image URL, so `er` is its only way to drop the cover box. It must stay
-                // limited to canvas sources: an ordinary panel whose cleaned image is not cached (evicted, or a
-                // different job's erased marks) would otherwise lose its cover box with the original lettering
-                // still on the page — the translation then sits on top of the untranslated text.
+                // If the source image was cleaned, keep the local text-box cover until the replacement really loads.
+                // The clean image removes only the recognized lettering patch; failed/unsupported sources retain the
+                // small text-box cover instead of flattening the whole speech-bubble interior.
+                .put("cl", WebModeTextRemovalCache.isErased(b.src, WebModeTextRemovalCache.bubbleKey(b)))
                 .put("er", b.src.startsWith("ns-canvas:", true) &&
-                    WebModeTextRemovalCache.isErased(b.src, WebModeTextRemovalCache.bubbleKey(b))))
+                    WebModeTextRemovalCache.isErased(b.src, WebModeTextRemovalCache.bubbleKey(b)))
+                .apply {
+                    if (b.cv.size >= 4 && b.w > 0f && b.h > 0f) {
+                        val bl = b.cx - b.w / 2f
+                        val bt = b.cy - b.h / 2f
+                        val ja = JSONArray()
+                        var q = 0
+                        while (q + 3 < b.cv.size) {
+                            ja.put(r5((b.cv[q] - bl) / b.w)).put(r5((b.cv[q + 1] - bt) / b.h))
+                                .put(r5((b.cv[q + 2] - bl) / b.w)).put(r5((b.cv[q + 3] - bt) / b.h))
+                            q += 4
+                        }
+                        put("cv", ja)
+                    }
+                })
         }
         // The translated text goes in last, so nothing in it can be mistaken for a placeholder.
         val sources = JSONArray()
+        val cleanSources = JSONObject()
         // Pass every OCR source, including bubbles with no translation. Otherwise an off-screen
         // query-ID variant could be mistaken for the one translated item still in the DOM.
-        layout.bubbles.asSequence()
+        // Cleaned URLs (especially data: URLs) appear only once per source; bubble items carry a small boolean flag.
+        val sourceList = layout.bubbles.asSequence()
             .map { WebModeLogic.normalizeUrl(it.src) }
             .filter { it.isNotBlank() }
             .distinct()
-            .forEach { sources.put(it) }
+            .toList()
+        val erasedSources = layout.bubbles.asSequence()
+            .filter { WebModeTextRemovalCache.isErased(it.src, WebModeTextRemovalCache.bubbleKey(it)) }
+            .map { WebModeLogic.normalizeUrl(it.src) }
+            .filter { it.isNotBlank() }
+            .toSet()
+        for (src in sourceList) {
+            sources.put(src)
+            if (src in erasedSources) {
+                WebModeTextRemovalCache.urlFor(src)?.takeIf { it.isNotBlank() }?.let { cleanSources.put(src, it) }
+            }
+        }
         return "try{document.documentElement.style.setProperty('--ns-bi','" + bottomInsetPx + "px');}catch(e){};" + BUBBLES
             .replace("__FONT__", JSONObject.quote(font))
             .replace("__PID__", JSONObject.quote(pageId))
             .replace("__ITEMS__", arr.toString())
             .replace("__SOURCES__", sources.toString())
+            .replace("__CLEAN_SOURCES__", cleanSources.toString())
     }
 }
 

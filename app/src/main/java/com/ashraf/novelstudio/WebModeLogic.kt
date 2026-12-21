@@ -9,13 +9,11 @@ internal object WebModeLogic {
 
     fun normalizeUrl(u: String): String = u.substringBefore('#').trim()
 
-    /** Remove duplicate image URLs and order panels by their position in the page. */
+    /** Remove duplicate panel elements at the same geometry and order them by document position. */
     fun dedupeAndOrder(refs: List<PanelRef>): List<PanelRef> {
-        val ordered = refs.distinctBy { normalizeUrl(it.src) }
-            .sortedWith(compareBy<PanelRef>({ it.top }, { it.left }))
-        // Lazy-loading pages keep a clone of the same picture at exactly the same position (the URL differs only in its
-        // query string). The clone was downloaded and OCR-ed again, and its failed download sent the whole job to the
-        // 17-20 s screen-capture fallback.
+        // Do not dedupe by URL alone: virtualized readers can reuse the same image URL at several
+        // document offsets, and those offsets represent different panels / canvas generations.
+        val ordered = refs.sortedWith(compareBy<PanelRef>({ it.top }, { it.left }))
         val out = ArrayList<PanelRef>(ordered.size)
         for (r in ordered) {
             val twin = out.any { o ->
@@ -25,6 +23,44 @@ internal object WebModeLogic {
             if (!twin) out.add(r)
         }
         return out
+    }
+
+    private fun hostOfUrl(u: String): String =
+        u.substringAfter("://", "").substringBefore('/').substringBefore('?').substringBefore(':').lowercase()
+
+    /**
+     * Page furniture that is not a comic panel (promo banners, avatars of the comment section, UI sprites). The log
+     * showed 220x202, 420x86, 420x420 and 34x34 images from other hosts being "read" again and again: each one cost
+     * Lens + ML Kit calls, produced garbage such as "아 하c YO P" and made the read-ahead reply fail its alignment
+     * check. A picture is dropped only when the page also has a clearly bigger picture from ANOTHER host that
+     * dominates it (the real panels) and this one is much smaller; then it cannot be a panel of the chapter.
+     */
+    fun dropChromeImages(refs: List<PanelRef>): List<PanelRef> {
+        if (refs.size < 2) return refs
+        val byHost = refs.groupBy { hostOfUrl(it.src) }
+        if (byHost.size < 2) return refs
+        val dominantHost = byHost.maxByOrNull { (_, v) -> v.sumOf { it.w.toLong() * it.h } }?.key ?: return refs
+        val dom = byHost[dominantHost].orEmpty()
+        if (dominantHost.isEmpty() || dom.isEmpty()) return refs
+        // Build the reference statistics from actual panel-sized images only. A short strip/banner
+        // can be a legitimate page image from the dominant CDN, but must not lower min-height enough
+        // to make a square comment avatar from another host look like a comic panel.
+        val panelEvidence = dom.filter { it.w >= 120 && it.h >= 100 }
+        val evidence = panelEvidence.ifEmpty { dom }
+        val areas = evidence.map { it.w.toLong() * it.h }.sorted()
+        val medianDom = areas[areas.size / 2]
+        if (medianDom <= 0L) return refs
+        val domWidth = evidence.maxOf { it.w }
+        val minPanelHeight = evidence.minOf { it.h }
+        return refs.filter { r ->
+            if (hostOfUrl(r.src) == dominantHost) return@filter true
+            val area = r.w.toLong() * r.h
+            val tiny = r.w < 120 || r.h < 100
+            val smallerThanPanels = area < medianDom * 0.6
+            val narrowerThanPanels = r.w < domWidth * 0.9
+            // Keep similarly sized panels from mixed CDNs; drop small square avatars and promo furniture.
+            !(tiny || (smallerThanPanels && (narrowerThanPanels || r.h < 0.5 * minPanelHeight)) || r.h < r.w * 0.3)
+        }
     }
 
     private val KO = Regex("naver\\.com|kakao|webtoons\\.com/ko|comic\\.naver", RegexOption.IGNORE_CASE)

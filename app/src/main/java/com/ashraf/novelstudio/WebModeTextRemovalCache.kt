@@ -2,6 +2,7 @@ package com.ashraf.novelstudio
 
 import android.content.Context
 import android.net.Uri
+import android.util.Base64
 import android.webkit.WebResourceResponse
 import java.io.File
 import java.io.FileInputStream
@@ -170,6 +171,28 @@ internal object WebModeTextRemovalCache {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean = size > 12
     }
 
+    /** Inline cleaned pictures for canvas/blob panels (no file URL to store under), bounded. */
+    private val inlineUrls = object : LinkedHashMap<String, String>(8, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean = size > 6
+    }
+
+    @Synchronized
+    fun storeInlineCleanedBytes(sourceUrl: String, encodedImage: ByteArray, mime: String): Boolean {
+        val identity = WebModeLogic.normalizeUrl(sourceUrl)
+        if ((!identity.startsWith("ns-canvas:") && !identity.startsWith("blob:", true)) ||
+            encodedImage.isEmpty()) return false
+        val header = "data:$mime;base64,"
+        val estimatedChars = header.length.toLong() + ((encodedImage.size.toLong() + 2L) / 3L) * 4L
+        if (estimatedChars > 450_000L) {
+            OcrDiag.log("CLEAN", "inline replacement exceeds per-image memory cap chars=$estimatedChars")
+            return false
+        }
+        val dataUrl = header + Base64.encodeToString(encodedImage, Base64.NO_WRAP)
+        if (identity.startsWith("ns-canvas:")) storeCanvasCleaned(identity, dataUrl)
+        else inlineUrls[identity] = dataUrl
+        return true
+    }
+
     @Synchronized
     fun storeCanvasCleaned(sourceUrl: String, dataUrl: String) {
         val slot = WebModeLayoutStore.canvasSourceSlot(sourceUrl) ?: return
@@ -184,8 +207,9 @@ internal object WebModeTextRemovalCache {
 
     @Synchronized
     fun urlFor(sourceUrl: String): String? {
-        // A canvas panel is served from the in-memory table, not the on-disk cache.
+        // A canvas/blob panel is served from the in-memory table, not the on-disk cache.
         canvasUrlFor(sourceUrl)?.let { return it }
+        inlineUrls[WebModeLogic.normalizeUrl(sourceUrl)]?.let { return it }
         // has() verifies the file is still there, so the overlay never receives a URL whose bytes are gone
         // (that left a broken <img>: no cleaned picture AND no cover box, original lettering showing through).
         if (!has(sourceUrl)) return null

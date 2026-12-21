@@ -2659,6 +2659,24 @@ return t.length>=40?'TXT:'+t:'';
 
     private fun activityDotStatuses(): List<ActivityDotStatus> {
         val statuses = ArrayList<ActivityDotStatus>()
+        // Live diagnostic: one plain step line so a stall shows WHERE it stopped:
+        // 1 finding panels -> 2 detector+OCR -> 3 waiting for chatbot ->
+        // 4 chatbot translating -> 5 placing bubbles. Idle = watching the page.
+        if (DeepSeekRealtimeTranslation.isEnabled(this) && webModeOn()) {
+            val stageNow = webModeStage.lowercase()
+            val step = when {
+                activePlacementIds.isNotEmpty() -> "Live 5/5: placing translated bubbles"
+                running?.let { isDeepSeekLivePanel(it) } == true -> "Live 4/5: chatbot translating"
+                queue.isNotEmpty() -> "Live 3/5: waiting for the chatbot"
+                webModeHandle != null && (stageNow.contains("loading") || stageNow.contains("discovering") || stageNow.contains("finding")) ->
+                    "Live 1/5: finding panels on screen"
+                webModeHandle != null -> "Live 2/5: detector + OCR reading bubbles" +
+                    (if (webModeStage.isNotBlank()) " (" + webModeStage + ")" else "")
+                aheadOcrHandle != null -> "Live: reading ahead panels"
+                else -> "Live: watching page - scroll to a panel"
+            }
+            statuses.add(ActivityDotStatus("live-step", 0xFF8AB4F8.toInt(), step, blinking = false))
+        }
         val stage = webModeStage.lowercase()
         val prefetchStage = webModePrefetchStage.lowercase()
         val aheadStage = aheadOcrStage.lowercase()
@@ -2905,7 +2923,8 @@ return t.length>=40?'TXT:'+t:'';
             // Always name the reason when off: a silent "off" was indistinguishable from "not installed" and
             // hid the fact that the default auto mode never enabled it on this phone.
             BubbleDetector.disabledReason(this) == null ->
-                "ON" + (BubbleDetector.lastInfo.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: "")
+                "ON" + (BubbleDetector.lastInfo.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: "") +
+                    (if (BubbleSegDetector.enabled(this)) " · masks ON" else "")
             else -> "OFF (" + BubbleDetector.disabledReason(this) + ")"
         }
         val paint = when {
@@ -4495,7 +4514,7 @@ return t.length>=40?'TXT:'+t:'';
             extReaderContent = stored
             hideExtensions()
             if (mode == Mode.CHAT) setMode(Mode.SPLIT)
-            setReadMode(if (book.kind == SourceKind.WEBTOON) ReadMode.SCAN else ReadMode.NOVEL)
+            setReadMode(extChapterReadMode(book))
             renderExtReader()
             SourceStore.libraryEntry(this, book)?.let { entry ->
                 entry.lastChapterUrl = chapter.url
@@ -4521,8 +4540,9 @@ return t.length>=40?'TXT:'+t:'';
             extReaderContent = content
             hideExtensions()
             if (mode == Mode.CHAT) setMode(Mode.SPLIT)
-            // Novel chapters translate as text; webtoon chapters scan as images.
-            setReadMode(if (book.kind == SourceKind.WEBTOON) ReadMode.SCAN else ReadMode.NOVEL)
+            // Novel chapters translate as text; webtoon chapters keep the
+            // reader's last webtoon sub-mode (Live stays Live, Scan stays Scan).
+            setReadMode(extChapterReadMode(book))
             renderExtReader()
             // Remember the reading position for Library / Continue.
             SourceStore.libraryEntry(this, book)?.let { entry ->
@@ -4536,6 +4556,14 @@ return t.length>=40?'TXT:'+t:'';
             }
         }
     }
+
+    /** Webtoon chapters open in the last-used webtoon sub-mode, so opening a
+     *  chapter from Extensions never silently switches Live off. */
+    private fun extChapterReadMode(book: SourceBook): ReadMode =
+        if (book.kind != SourceKind.WEBTOON) ReadMode.NOVEL
+        else if (currentReadMode() == ReadMode.REALTIME ||
+            Prefs.get(this, "lastToonSub", "scan") == "rt") ReadMode.REALTIME
+        else ReadMode.SCAN
 
     private fun renderExtReader() {
         val book = extReaderBook ?: return
@@ -7178,6 +7206,9 @@ return t.length>=40?'TXT:'+t:'';
             // Force Extract may scroll the screen; real-time OCR must stay viewport-only.
             force = Prefs.bool(this, "wmForce") && !realtimeViewport,
             forceFreshOcr = forceFresh,
+            scanDirection = if (!realtimeViewport && !forceFresh) ScanMode.direction(this).key else "scroll",
+            refineAlive = { u -> token == navToken && cleanUrl(novelWv.url.orEmpty()) == cleanUrl(u) },
+            onRefined = { u -> redrawRefinedOverlay(u) },
             isValid = { token == navToken && jobSeq == webModeJobSerial },
             onProgress = { stage, pct ->
                 if (token == navToken && jobSeq == webModeJobSerial) {
@@ -7385,6 +7416,9 @@ return t.length>=40?'TXT:'+t:'';
         val token = prefetchToken
         webModePrefetchHandle = webMode.start(WebModeRequest(
             webView = prefetchWv,
+            scanDirection = ScanMode.direction(this).key,
+            forceAccurate = true,
+            refineAlive = { _ -> token == prefetchToken },
             isValid = { prefetchLoading && token == prefetchToken },
             onProgress = { stage, pct ->
                 webModePrefetchStage = stage
@@ -7459,6 +7493,13 @@ return t.length>=40?'TXT:'+t:'';
             chatWv.evaluateJavascript(Js.clearSendState(), null)
             toast("🔁 Sending the same text to the chatbot again…")
             enqueue(failed)
+            return
+        }
+        if (webModeOn() && !DeepSeekRealtimeTranslation.isEnabled(this) && !skipScanAsk && ScanMode.askBefore(this)) {
+            askScanOptions {
+                skipScanAsk = true
+                try { extractCopy() } finally { skipScanAsk = false }
+            }
             return
         }
         navToken++
@@ -10322,7 +10363,7 @@ Do not invent text. Keep each translation short enough to fit a speech bubble.
             "🧹 Clear OCR Log (then reproduce the problem)",
             menuDetectorLabel(), menuRealtimeAutoOcrLabel(), menuEngine2Label(), menuUnlockCopyLabel(),
             "Scripts", "Ad blocking",
-            "Extensions", "Workspace", menuExtReaderLabel()
+            "Extensions", "Workspace", menuExtReaderLabel(), menuScanDirLabel()
         )
         // Rows that are not offered here. Their underlying features and code remain unchanged.
         val hidden = setOf(2, 6, 8, 10, 11, 13, 17, 18, 25)
@@ -10332,7 +10373,7 @@ Do not invent text. Keep each translation short enough to fit a speech bubble.
             16 to Ic.RELOAD, 19 to Ic.BOOK, 20 to Ic.TEXT, 21 to Ic.SLIDERS, 23 to Ic.TEXT, 24 to Ic.LOCK,
             27 to Ic.SHIELD, 28 to Ic.TEXT, 29 to Ic.SLIDERS, 30 to Ic.TRANSLATE, 31 to Ic.GLOBE, 32 to Ic.SPARK, 33 to Ic.SPARK, 34 to Ic.TRANSLATE, 35 to Ic.SPARK, 36 to Ic.TEXT, 37 to Ic.TEXT, 38 to Ic.TEXT,
             39 to Ic.RELOAD, 40 to Ic.CLOCK, 41 to Ic.CLOCK, 22 to Ic.SEARCH, 42 to Ic.SEARCH, 43 to Ic.TRANSLATE, 44 to Ic.CLOCK, 45 to Ic.SEARCH, 46 to Ic.SPARK, 47 to Ic.SPARK, 48 to Ic.TRANSLATE, 49 to Ic.RELOAD, 50 to Ic.SEARCH, 51 to Ic.SPARK, 52 to Ic.SEARCH, 53 to Ic.SLIDERS, 54 to Ic.SPARK, 55 to Ic.TRANSLATE, 56 to Ic.SHARE, 57 to Ic.SEARCH, 58 to Ic.SEARCH, 59 to Ic.RELOAD, 60 to Ic.SEARCH, 61 to Ic.TRANSLATE, 62 to Ic.SPARK, 63 to Ic.TEXT,
-            64 to Ic.SLIDERS, 65 to Ic.SHIELD, 66 to Ic.GRID, 67 to Ic.GLOBE, 68 to Ic.BOOK
+            64 to Ic.SLIDERS, 65 to Ic.SHIELD, 66 to Ic.GRID, 67 to Ic.GLOBE, 68 to Ic.BOOK, 69 to Ic.SLIDERS
         )
         // Everyday rows stay open; everything technical lives behind one ADVANCED fold.
         val daily = listOf(
@@ -10346,7 +10387,7 @@ Do not invent text. Keep each translation short enough to fit a speech bubble.
         )
         val advanced = listOf(
             "TRANSLATION" to listOf(47, 12, 19, 14, 26, 30, 39, 40, 44, 46),
-            "WEBTOON TOOLS" to listOf(62, 31, 32, 36, 34, 38, 41, 43, 48, 49, 51, 61),
+            "WEBTOON TOOLS" to listOf(62, 69, 31, 32, 36, 34, 38, 41, 43, 48, 49, 51, 61),
             "BROWSER" to listOf(15, 16, 21, 24, 29, 35),
             "DIAGNOSTICS" to listOf(22, 27, 28, 42, 45, 52)
         )
@@ -10514,6 +10555,7 @@ Do not invent text. Keep each translation short enough to fit a speech bubble.
                     if (extReaderContent != null && !extensionsVisible()) renderExtReader()
                     toast("Reader view: " + nextMode.label)
                 }
+                69 -> { scanDirectionDialog { refresh(i, menuScanDirLabel()) } }
                 63 -> {
                     Prefs.put(this, "unlockCopy", if (unlockCopyOn()) "0" else "1")
                     applyUnlockCopy()
@@ -11211,22 +11253,89 @@ ${rows.take(220).joinToString("\n")}
         })
     }
 
+    private fun menuScanDirLabel(): String {
+        val d = ScanMode.direction(this)
+        val short = when (d) { ScanDirection.SCROLL -> "Top \u2192 Bottom"; ScanDirection.RTL -> "Right \u2192 Left"; ScanDirection.LTR -> "Left \u2192 Right" }
+        return "\U0001F9ED Scan direction: $short" + if (ScanMode.askBefore(this)) " (asks on \u26A1)" else " (no question)"
+    }
+
+    /** Menu: pick the scan direction for good and decide whether \u26A1 asks before every scan. */
+    private fun scanDirectionDialog(onDone: () -> Unit) {
+        val dirs = ScanDirection.values()
+        var sel = dirs.indexOf(ScanMode.direction(this)).coerceAtLeast(0)
+        AlertDialog.Builder(this)
+            .setTitle("Scanning direction")
+            .setSingleChoiceItems(dirs.map { it.label }.toTypedArray(), sel) { _, which -> sel = which }
+            .setPositiveButton("Save & ask each time") { d, _ ->
+                ScanMode.setDirection(this, dirs[sel]); Prefs.putBool(this, ScanMode.PREF_ASK, true); d.dismiss(); onDone()
+            }
+            .setNeutralButton("Save, don't ask") { d, _ ->
+                ScanMode.setDirection(this, dirs[sel]); Prefs.putBool(this, ScanMode.PREF_ASK, false); d.dismiss(); onDone()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private var skipScanAsk = false
+
+    /** Scanning mode: the three questions asked before a scan (scroll / right to left / left to right). */
+    private fun askScanOptions(onChosen: () -> Unit) {
+        val dirs = ScanDirection.values()
+        var sel = dirs.indexOf(ScanMode.direction(this)).coerceAtLeast(0)
+        AlertDialog.Builder(this)
+            .setTitle("How should this chapter be scanned?")
+            .setSingleChoiceItems(dirs.map { it.label }.toTypedArray(), sel) { _, which -> sel = which }
+            .setPositiveButton("Start scan") { d, _ ->
+                ScanMode.setDirection(this, dirs[sel])
+                d.dismiss()
+                onChosen()
+            }
+            .setNeutralButton("Don't ask again") { d, _ ->
+                ScanMode.setDirection(this, dirs[sel])
+                Prefs.putBool(this, ScanMode.PREF_ASK, false)
+                d.dismiss()
+                onChosen()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    /** Background geometry refinement finished: redraw the visible overlay with the exact bubble shapes. */
+    private fun redrawRefinedOverlay(url: String) {
+        if (!webModeOn()) return
+        val ch = lastChapter ?: return
+        if (cleanUrl(ch.url) != cleanUrl(url) || cleanUrl(novelWv.url.orEmpty()) != cleanUrl(url)) return
+        if (!shownTranslated) return
+        if (running != null || activePlacementIds.isNotEmpty()) {
+            handler.postDelayed({ redrawRefinedOverlay(url) }, 2000L)
+            return
+        }
+        val layout = WebModeLayoutStore.get(this, url) ?: return
+        val values = layout.bubbles.map { it.translatedText.takeIf { v -> v.isNotBlank() } }
+        if (values.none { it != null }) return
+        val placementId = beginTranslationPlacement()
+        novelWv.evaluateJavascript(
+            WebModeWriter.bubbleScript(layout, values, Prefs.fontFile(this), pageKey(url))
+        ) { finishTranslationPlacement(placementId) }
+    }
+
     private fun menuDetectorLabel(): String =
         "🫧 Bubble & text detector: " + (if (BubbleDetector.enabled(this)) "ACTIVE" else if (BubbleDetector.isInstalled(this)) "installed" else "not installed")
 
     /**
-     * Koharu YOLO26s ONNX segmentation model (≈ 42 MB). The file is downloaded from inside the app and accepted
-     * only after the exact size, pinned SHA-256, output-contract self-test and real inference smoke test succeed.
+     * Comic text-and-bubble detector (ONNX, \u2248 11 MB) from the working
+     * in-1-minute,-later-detector branch. Downloaded on request and accepted
+     * only after the exact size, pinned SHA-256 and a real test run succeed.
      */
     private fun detectorDialog(onChanged: () -> Unit) {
         val installed = BubbleDetector.isInstalled(this)
         val b = AlertDialog.Builder(this)
             .setTitle("Bubble & text detector")
             .setMessage(BubbleDetector.status(this) +
-                "\n\nKoharu segments frame, dialogue_text, balloon and onomatopoeia_text regions and returns instance masks. " +
-                "Input resolution adapts to available RAM; low-memory phones use smaller stride-aligned inputs.")
+                "\n\nIt finds speech bubbles, the lettering inside them and free lettering (sound effects), " +
+                "so lines from two different bubbles are never joined and translations sit in the right bubble.")
         if (!installed && !BubbleDetector.isDownloading()) {
-            b.setPositiveButton("Download (≈ 42 MB)") { _, _ ->
+            b.setPositiveButton("Download (\u2248 11 MB)") { _, _ ->
                 toast("⬇️ Downloading the detector…")
                 BubbleDetector.download(this, { pct ->
                     if (pct == 100) {
@@ -11236,7 +11345,7 @@ ${rows.take(220).joinToString("\n")}
                     }
                 }, { err ->
                     runOnUiThread {
-                        toast(if (err == null) "✅ Koharu installed and tested on this phone" else "❌ Koharu: $err")
+                        toast(if (err == null) "✅ Detector installed and tested on this phone" else "❌ Detector: $err")
                         onChanged()
                     }
                 })
@@ -11252,6 +11361,40 @@ ${rows.take(220).joinToString("\n")}
             b.setNegativeButton("Remove model") { _, _ -> BubbleDetector.delete(this); toast("Model removed"); onChanged() }
         } else {
             b.setNegativeButton("Close", null)
+        }
+        b.setNeutralButton("Balloon masks…") { _, _ -> segModelDialog(onChanged) }
+        b.show()
+    }
+
+    /** Optional second model: only gives the balloons the main detector found their real outline (mask). */
+    private fun segModelDialog(onChanged: () -> Unit) {
+        val installed = BubbleSegDetector.isInstalled(this)
+        val b = AlertDialog.Builder(this)
+            .setTitle("Balloon mask model")
+            .setMessage(BubbleSegDetector.status(this) +
+                "\n\nThe main detector stays in charge of everything. This model only adds the exact balloon outline so the " +
+                "old lettering is hidden inside the balloon. It runs only while reading ahead, never when memory is low.")
+        if (!installed && !BubbleSegDetector.isDownloading()) {
+            b.setPositiveButton("Download (\u2248 12 MB)") { _, _ ->
+                toast("⬇️ Downloading the mask model…")
+                BubbleSegDetector.download(this, { pct ->
+                    if (pct % 25 == 0) runOnUiThread { toast("⬇️ Mask model $pct%") }
+                }, { err ->
+                    runOnUiThread {
+                        toast(if (err == null) "✅ Mask model installed and tested on this phone" else "❌ Mask model: $err")
+                        onChanged()
+                    }
+                })
+            }
+            b.setNegativeButton("Close", null)
+        } else if (installed) {
+            b.setPositiveButton("Mode: " + BubbleSegDetector.mode(this)) { _, _ ->
+                val next = when (BubbleSegDetector.mode(this)) { "auto" -> "on"; "on" -> "off"; else -> "auto" }
+                BubbleSegDetector.setMode(this, next)
+                toast("Mask model mode: $next")
+                onChanged()
+            }
+            b.setNegativeButton("Remove model") { _, _ -> BubbleSegDetector.delete(this); toast("Mask model removed"); onChanged() }
         }
         b.show()
     }

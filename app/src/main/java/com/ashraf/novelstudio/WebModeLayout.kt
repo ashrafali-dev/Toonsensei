@@ -45,14 +45,25 @@ internal data class WmBubble(
      * lettering inside a speech bubble. Such text is only erased when the AI inpainter can do it cleanly.
      */
     val free: Boolean = false,
-    /** True when the cover bounds and text-safe rectangle came directly from the YOLO instance mask. */
+    /** True when the cover bounds and text-safe rectangle came directly from a segmentation mask. */
     val modelMaskFit: Boolean = false,
-    /**
-     * Original OCR text-region geometry, separate from [cx]/[cy]/[w]/[h] which may expand to the whole speech bubble.
-     * Fractions of the source image. Zero size means an older saved layout and falls back to the cover box.
-     */
+    /** Original OCR text-region geometry (fractions); zero size = older saved layout. */
     val ocrCx: Float = 0f, val ocrCy: Float = 0f, val ocrW: Float = 0f, val ocrH: Float = 0f
 )
+
+/** The app's own status pill / toasts are never comic lettering. Pure function, shared by every reading mode. */
+internal object UiChromeFilter {
+    private val PHRASES = listOf(
+        "reading this screen", "reading ahead", "reading the page", "sending to chatbot", "ai painter",
+        "detector on", "detector off", "detector not installed", "mask only mode", "balloon masks",
+        "এআই পেইন্টার", "ডিটেক্টর", "স্ক্রিনটি পড়া হচ্ছে", "পেইন্টার বন্ধ"
+    )
+    fun isChrome(text: String): Boolean {
+        val n = text.lowercase().replace(Regex("[^\\p{L}\\p{N}]+"), " ").trim()
+        if (n.isEmpty()) return false
+        return PHRASES.any { n.contains(it) } || n.startsWith("ocr lens") || n.startsWith("ocr ml kit")
+    }
+}
 
 /**
  * The bubbles of one chapter, in the same order as their text paragraphs in the chapter text that is
@@ -103,22 +114,14 @@ internal class WebModeLayout(val titleOffset: Int, val bubbles: List<WmBubble>) 
             WebModeLayout(o.optInt("to", 1), list)
         } catch (_: Exception) { null }
 
-        private val MARK = Regex("\\[(\\d{3,})\\]")
+        private val MARK = Regex("\\[\\s*(\\d{1,4})\\s*\\]")
         private val HASH_NOISE = Regex("[\\s\\p{P}\\p{S}]+")
 
         /** Canonical OCR text: OCR whitespace, case and punctuation variation must not resend it. */
         fun normalizeOcrText(text: String): String =
             text.lowercase().replace(HASH_NOISE, "").trim()
 
-        /**
-         * The identity of a bubble for caching and de-duplication: its image, its quantised position and
-         * size, and its normalised OCR text.
-         *
-         * Position is not optional. Keying only on the text (as the realtime cache key once did) merged two
-         * bubbles that carry identical lettering — "!", "?!", "...", a repeated name are common in comics —
-         * onto one entry, so a translation produced for bubble A was also drawn on bubble B. Any per-bubble
-         * key must go through here so text-only collisions are impossible.
-         */
+        /** Stable per-bubble identity: normalized source URL + position + normalized OCR text. */
         fun bubbleIdentity(b: WmBubble): String {
             val src = WebModeLogic.normalizeUrl(b.src)
             val text = normalizeOcrText(b.sourceText)
@@ -128,72 +131,167 @@ internal class WebModeLayout(val titleOffset: Int, val bubbles: List<WmBubble>) 
             return "$src|$geometry|$text"
         }
 
-        /** Stable per-bubble fingerprint: a SHA-256 of [bubbleIdentity]. */
+        /** Stable per-bubble fingerprint: normalized OCR text plus its image and relative position. */
         fun fingerprint(b: WmBubble): String {
+            val src = WebModeLogic.normalizeUrl(b.src)
+            val text = normalizeOcrText(b.sourceText)
+            val geometry = listOf(b.cx, b.cy, b.w, b.h).joinToString(",") {
+                Math.round(it * 10000f).toInt().toString()
+            }
             val bytes = java.security.MessageDigest.getInstance("SHA-256")
-                .digest(bubbleIdentity(b).toByteArray(Charsets.UTF_8))
+                .digest("$src|$geometry|$text".toByteArray(Charsets.UTF_8))
             return bytes.joinToString("") { "%02x".format(it) }
+        }
+
+        /**
+         * Cache identity for text read from a recycled canvas. Unlike the general text cache, it
+         * includes the stable canvas slot and coarse normalized geometry so two equal dialogues on
+         * different visible panels cannot borrow one another's translation. Coordinates are
+         * quantized to 1% of the image to tolerate small OCR-box jitter between scan passes.
+         */
+        /**
+         * Stable cache prefix for one canvas slot or exact blob URL. Keeping the source identity readable in
+         * the key lets canvas-transition handling invalidate stale entries without scanning every layout.
+         */
+        fun canvasBubbleCachePrefix(sourceUrl: String): String? {
+            val normalizedSrc = WebModeLogic.normalizeUrl(sourceUrl)
+            val sourceIdentity = WebModeLayoutStore.canvasSourceSlot(normalizedSrc)
+                ?: normalizedSrc.takeIf { it.startsWith("blob:", ignoreCase = true) }
+                ?: return null
+            return "jcanvas:$sourceIdentity|"
+        }
+
+        fun canvasBubbleCacheIdentity(b: WmBubble): String? {
+            val prefix = canvasBubbleCachePrefix(b.src) ?: return null
+            val text = normalizeOcrText(b.sourceText)
+            val geometry = listOf(b.cx, b.cy, b.w, b.h).joinToString(",") {
+                Math.round(it * 100f).toInt().toString()
+            }
+            val material = "$geometry|$text"
+            val bytes = java.security.MessageDigest.getInstance("SHA-256")
+                .digest(material.toByteArray(Charsets.UTF_8))
+            return prefix + bytes.joinToString("") { "%02x".format(it) }
+        }
+
+        /**
+         * Background geometry refinement (the detector runs AFTER the fast text scan). Only the SHAPE data of a bubble is
+         * replaced, and only when the refined pass read the very same text at about the same place. List order, size and
+         * [WmBubble.sourceText]/[WmBubble.translatedText] never change, so a translation that is being aligned by index
+         * stays valid. Returns the new list and how many bubbles were upgraded.
+         */
+        fun refineBubbles(old: List<WmBubble>, src: String, refined: List<WmBubble>): Pair<List<WmBubble>, Int> {
+            if (refined.isEmpty()) return old to 0
+            val want = WebModeLogic.normalizeUrl(src)
+            val used = BooleanArray(refined.size)
+            var n = 0
+            val out = old.map { b ->
+                if (WebModeLogic.normalizeUrl(b.src) != want) return@map b
+                val key = normalizeOcrText(b.sourceText)
+                if (key.isEmpty()) return@map b
+                var best = -1
+                var bestD = 0.12f
+                for (j in refined.indices) {
+                    if (used[j]) continue
+                    val r = refined[j]
+                    if (normalizeOcrText(r.sourceText) != key) continue
+                    val d = Math.hypot((r.cx - b.cx).toDouble(), (r.cy - b.cy).toDouble()).toFloat()
+                    if (d <= bestD) { bestD = d; best = j }
+                }
+                if (best < 0) return@map b
+                used[best] = true
+                n++
+                val r = refined[best]
+                b.copy(
+                    cx = r.cx, cy = r.cy, w = r.w, h = r.h, angle = r.angle, font = r.font,
+                    bg = r.bg, fg = r.fg, fg2 = r.fg2, soft = r.soft, stroke = r.stroke,
+                    tcx = r.tcx, tcy = r.tcy, tbw = r.tbw, tbh = r.tbh, cv = r.cv, free = r.free
+                )
+            }
+            return out to n
         }
 
         /** Map the current reply to the current scan, then retain the result on the matching bubbles. */
         fun translated(layout: WebModeLayout, values: List<String?>): WebModeLayout =
             WebModeLayout(layout.titleOffset, layout.bubbles.mapIndexed { i, b ->
                 val value = values.getOrNull(i)?.trim().orEmpty()
-                if (value.isEmpty()) b else b.copy(translatedText = value)
+                // The app's own status text is never lettering: it stays in the list (indexes must not shift) but
+                // never receives a translation, so it can never be painted on a page.
+                if (value.isEmpty() || UiChromeFilter.isChrome(b.sourceText)) b else b.copy(translatedText = value)
             })
         private val NL = Regex("\\s*\\n\\s*")
 
         /**
-         * Align the chatbot's marked reply to exact OCR bubbles. A markerless reply has no stable
-         * bubble identity; matching it by paragraph count can silently put every translation in
-         * the wrong box after the model merges, reorders, or drops one paragraph. In that case the
-         * caller must show the reader view, never guess placement.
+         * Align translations by their explicit marker number, not by response position.
+         * A missing/empty/noise marker leaves only that bubble untranslated; it must not
+         * discard good answers for other bubbles. Duplicate IDs are ambiguous for that ID
+         * only. Never shift later translations to fill a skipped slot.
          */
         fun align(text: String, layout: WebModeLayout): List<String?>? {
             val n = layout.bubbles.size
             if (n == 0) return null
-            // Per-marker placement: every marker that maps to a bubble is used, and a bad one is skipped
-            // alone instead of discarding the reply. The old version returned null for the whole answer on
-            // the first out-of-range number, on the title-offset ambiguity, and whenever fewer than 70 % of
-            // bubbles matched, so one bad number from the model threw away every good translation.
-            val placed = MarkerCodec.align(text, n, layout.titleOffset) { no, reason ->
-                OcrDiag.log("ALIGN_SKIP", "no=$no reason=$reason bubbles=$n titleOffset=${layout.titleOffset}")
+
+            val markers = MARK.findAll(text).toList()
+            if (markers.isEmpty()) {
+                OcrDiag.log("ALIGN", "bubbles=$n markers=0 -> REJECT (no markers)")
+                return null
             }
-            // Valid explicit marker IDs keep their exact OCR bubble slots. Failed marker bodies remain
-            // unplaced; guessing a spatial destination can silently show a correct translation on the wrong bubble.
-            // Markerless replies are handled separately and require exact paragraph-count agreement.
-            val spatialOrder = layout.bubbles.indices.sortedWith(
-                compareBy<Int> { layout.bubbles[it].cy }.thenBy { layout.bubbles[it].cx }
+
+            val expectedFirst = 1 + layout.titleOffset
+            val expectedLast = expectedFirst + n - 1
+            val byNo = HashMap<Int, String>()
+            val seen = HashSet<Int>()
+            val duplicates = HashSet<Int>()
+            var skipped = 0
+            var unknown = 0
+
+            for ((i, marker) in markers.withIndex()) {
+                val number = marker.groupValues[1].toIntOrNull() ?: continue
+                val end = if (i + 1 < markers.size) markers[i + 1].range.first else text.length
+                val body = text.substring(marker.range.last + 1, end).trim()
+                if (number !in expectedFirst..expectedLast) {
+                    unknown++
+                    continue
+                }
+                if (!seen.add(number)) {
+                    duplicates.add(number)
+                    byNo.remove(number)
+                    skipped++
+                    continue
+                }
+                // Empty and legacy tilde-only bodies mean "skip this bubble", not "reject batch".
+                if (body.isEmpty() || body.matches(Regex("[~\\uFF5E]+"))) {
+                    skipped++
+                    continue
+                }
+                byNo[number] = body
+            }
+
+            duplicates.forEach { byNo.remove(it) }
+            val out = List(n) { i -> byNo[expectedFirst + i]?.replace(NL, " ") }
+            val placed = out.count { !it.isNullOrBlank() }
+            if (placed == 0) {
+                OcrDiag.log("ALIGN", "bubbles=$n markers=${markers.size} -> REJECT (no usable entries)")
+                return null
+            }
+            val missing = n - placed
+            OcrDiag.log(
+                "ALIGN",
+                "bubbles=$n markers=${markers.size} placed=$placed missing=$missing skipped=$skipped duplicates=${duplicates.size} unknown=$unknown -> ACCEPT_PARTIAL"
             )
-            val repaired = MarkerCodec.recoverFailedMarkersBySpatialOrder(
-                text, n, layout.titleOffset, placed, spatialOrder
-            ) { no, targetIndex, reason ->
-                OcrDiag.log("ALIGN_FALLBACK", "no=$no -> bubble=${targetIndex + 1} reason=$reason bubbles=$n")
-            }
-            if (MarkerCodec.hasPlacement(repaired)) return repaired
-            // An explicit but malformed marker reply is NOT markerless prose. Never treat it as paragraphs:
-            // that could paint a marker body on the wrong bubble after its ID was rejected.
-            if (MarkerCodec.hasMarkers(text)) return null
-            // Markerless fallback is accepted only when paragraph count matches every bubble exactly.
-            val byParas = MarkerCodec.alignByParagraphs(text, n) { _, reason ->
-                OcrDiag.log("ALIGN_SKIP", "positional fallback refused: $reason")
-            }
-            return if (MarkerCodec.hasPlacement(byParas)) byParas else null
+            return out
         }
 
         /**
-         * Marker alignment, then a safe fallback when it fails.
-         *
-         * A single-bubble layout (every manual tap, and most realtime bubbles) has exactly one text box, so the
-         * reply belongs there no matter what the model did with the marker: renumbered it, dropped it, wrapped
-         * it, or answered in prose. Refusing to place it was the "marker not found, so nothing appears" bug.
-         *
-         * Multi-bubble layouts keep the strict rule: with several boxes, guessing the order can print the wrong
-         * line in the wrong place, and the reader view is the honest result.
+         * Partial marker alignment handles known IDs first. Fallback is allowed only for a single-bubble layout
+         * when the reply has at most one marker. Multi-bubble prose without reliable IDs stays unplaced.
+         * This avoids rejecting a good batch because of one empty entry, while also avoiding guessed shifted placement.
          */
         fun alignWithFallback(text: String, layout: WebModeLayout): List<String?>? {
             align(text, layout)?.let { return it }
             if (layout.bubbles.size != 1) return null
+            // A single bubble may safely recover a markerless or singly-renumbered answer, but two
+            // marker groups mean the model returned multiple answers. Never concatenate them into one bubble.
+            if (ANY_MARK.findAll(text).count() > 1) return null
             val answer = stripMarkers(text)
             if (answer.isBlank()) return null
             return listOf(answer)
@@ -438,6 +536,26 @@ internal object WebModeLayoutStore {
             (canvasGenerationBySource[sourceKey] ?: 0L) == generation
         }
 
+    /**
+     * Capture current generations for read-ahead batches without requiring their bubbles to be the current
+     * visible snapshot. Ahead OCR can legitimately describe a panel that has not reached the viewport yet.
+     * The stricter canvasVersions() above remains for visible placement validation.
+     */
+    @Synchronized
+    fun canvasCacheVersions(url: String, layout: WebModeLayout?): Map<String, Long> {
+        if (!hasCanvasSources(layout)) return emptyMap()
+        val currentLayout = layout ?: return emptyMap()
+        val sources = currentLayout.bubbles.asSequence()
+            .map { WebModeLogic.normalizeUrl(it.src) }
+            .filter { it.startsWith("ns-canvas:") }
+            .distinctBy { canvasSourceSlot(it) ?: it }
+            .toList()
+        return sources.associate { src ->
+            val generationKey = canvasIdentityKey(url, src)
+            generationKey to (canvasGenerationBySource[generationKey] ?: 0L)
+        }
+    }
+
     @Synchronized
     fun setScan(url: String, layout: WebModeLayout) { scans[key(url)] = layout }
 
@@ -473,6 +591,31 @@ internal object WebModeLayoutStore {
         mem[key(url)] = merged
         persist(ctx, url)
         return merged
+    }
+
+    /** The stored bubbles that belong to image [src] of [url] (current shapes, used to clean the picture). */
+    @Synchronized
+    fun bubblesForSrc(ctx: Context, url: String, src: String): List<WmBubble> {
+        val l = mem[key(url)] ?: scans[key(url)] ?: get(ctx, url) ?: return emptyList()
+        val want = WebModeLogic.normalizeUrl(src)
+        return l.bubbles.filter { WebModeLogic.normalizeUrl(it.src) == want && it.sourceText.isNotBlank() }
+    }
+
+    /** Upgrade the shape data of already-scanned bubbles of [src] (see [WebModeLayout.refineBubbles]). */
+    @Synchronized
+    fun refineGeometry(ctx: Context, url: String, src: String, refined: List<WmBubble>): Int {
+        val k = key(url)
+        var changed = 0
+        scans[k]?.let { l ->
+            val (list, n) = WebModeLayout.refineBubbles(l.bubbles, src, refined)
+            if (n > 0) { scans[k] = WebModeLayout(l.titleOffset, list); changed = maxOf(changed, n) }
+        }
+        val m = mem[k] ?: get(ctx, url)
+        if (m != null) {
+            val (list, n) = WebModeLayout.refineBubbles(m.bubbles, src, refined)
+            if (n > 0) { mem[k] = WebModeLayout(m.titleOffset, list); changed = maxOf(changed, n); persist(ctx, url) }
+        }
+        return changed
     }
 
     /** Replace the stored layout for a deliberate whole-page Web Mode translation. */
@@ -597,7 +740,7 @@ internal object WebModeLayoutStore {
         } == true
 
     private val CANVAS_SLOT = Regex(
-        "^ns-canvas:(-?\\d+),(-?\\d+),(?:\\d+(?:\\.\\d+)?)x(?:\\d+(?:\\.\\d+)?)$"
+        "^ns-canvas:(-?\\d+),(-?\\d+),(?:\\d+(?:\\.\\d+)?)x(?:\\d+(?:\\.\\d+)?)(?:@[^\\s]+)?$"
     )
 
     /** Stable identity for a recycled canvas independent of the current bitmap dimensions. */

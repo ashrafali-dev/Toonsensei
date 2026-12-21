@@ -1,11 +1,17 @@
 package com.ashraf.novelstudio
 
 /**
- * Pure-Kotlin geometry and compatibility helpers for balloon detections; Android-free so this code is JVM-testable.
+ * Pure-Kotlin part of the bubble / text detector (no Android types, so it is unit-tested on the JVM).
  *
- * The active ONNX model is Koharu YOLO26s segmentation, decoded in KoharuSegCore. Its frame/dialogue_text/balloon/
- * onomatopoeia_text outputs are mapped into these stable labels so existing grouping, mask and placement code can
- * consume them without a second classification heuristic.
+ * Model: Sundowner123/comic-text-and-bubble-detector (int8 ONNX copy of ogkalu/comic-text-and-bubble-detector,
+ * RT-DETR-v2, Apache-2.0). Contract taken from its model card:
+ *   inputs : images [N,3,640,640] float32 RGB 0..1 (the picture is STRETCHED, not letter-boxed),
+ *            orig_target_sizes [N,2] int64
+ *   outputs: labels [N,300], boxes [N,300,4] (xyxy), scores [N,300]   (no NMS needed, it is a DETR)
+ *   classes: 0 bubble (empty outline), 1 text_bubble (lettering inside a bubble), 2 text_free (lettering outside)
+ *
+ * The app passes orig_target_sizes = (SIZE, SIZE) on purpose: the returned boxes are then in 640x640 model space and
+ * [decode] scales them to the tile itself, so the width/height order of that tensor can never matter.
  */
 internal object BubbleDetectorCore {
     const val SIZE = 640
@@ -14,7 +20,7 @@ internal object BubbleDetectorCore {
     const val CLS_TEXT_FREE = 2
     const val SCORE_MIN = 0.30f
 
-    /** Compact instance mask sampled over the associated detector box. 1 = inside the balloon mask. */
+    /** Compact instance mask sampled over a detector box. 1 = inside the balloon. */
     class Mask(val width: Int, val height: Int, val pixels: ByteArray) {
         fun contains(x: Float, y: Float, l: Int, t: Int, r: Int, b: Int): Boolean {
             if (width <= 0 || height <= 0 || pixels.size < width * height || r <= l || b <= t) return true
@@ -27,16 +33,96 @@ internal object BubbleDetectorCore {
     /** One detection in the coordinates of the page that was scanned. */
     class Det(
         val label: Int, val score: Float, val l: Int, val t: Int, val r: Int, val b: Int,
-        val mask: Mask? = null
+        /** Real balloon outline from the optional mask model; null = only the box of the main detector is known. */
+        val seg: BubbleSegCore.Seg? = null
     ) {
+        private var maskOverride: Mask? = null
+
+        /** Compatibility constructor for the older mask-based helpers. */
+        constructor(label: Int, score: Float, l: Int, t: Int, r: Int, b: Int, mask: Mask?) :
+            this(label, score, l, t, r, b, null) { maskOverride = mask }
+
+        /**
+         * The balloon outline as a sampled mask: the explicit mask when one was
+         * given, otherwise derived from the segmentation model's outline.
+         */
+        val mask: Mask? by lazy {
+            maskOverride ?: seg?.let { sg ->
+                val mw = minOf(128, maxOf(1, sg.w))
+                val mh = minOf(128, maxOf(1, sg.h))
+                val px = ByteArray(mw * mh)
+                for (y in 0 until mh) for (x in 0 until mw) {
+                    val sx = sg.l + (x + 0.5f) * sg.w / mw
+                    val sy = sg.t + (y + 0.5f) * sg.h / mh
+                    if (sg.inside(sx.toInt(), sy.toInt())) px[y * mw + x] = 1
+                }
+                Mask(mw, mh, px)
+            }
+        }
+
         val w: Int get() = r - l
         val h: Int get() = b - t
         val area: Long get() = w.toLong() * h
         fun contains(x: Float, y: Float): Boolean {
-            if (x < l || x >= r || y < t || y >= b) return false
-            return mask?.contains(x, y, l, t, r, b) ?: true
+            if (!(x >= l && x < r && y >= t && y < b)) return false
+            val s = seg
+            if (s != null) return s.inside(x.toInt(), y.toInt())
+            return maskOverride?.contains(x, y, l, t, r, b) ?: true
         }
-        override fun toString(): String = "Det(label=$label score=$score box=[$l,$t,$r,$b] hasMask=${mask != null})"
+        override fun toString(): String = "Det(label=$label score=$score box=[$l,$t,$r,$b])"
+    }
+
+    class MaskGeometry(val detection: Det, val safe: IntArray, val bands: List<IntArray>)
+
+    /** Fraction of a pixel-space OCR box that the balloon outline actually contains. */
+    fun maskCoverage(d: Det, l: Int, t: Int, r: Int, b: Int, grid: Int = 7): Float {
+        if ((d.seg == null && d.mask == null) || r <= l || b <= t) return 0f
+        var inside = 0
+        var total = 0
+        for (gy in 0 until grid) for (gx in 0 until grid) {
+            val x = l + (gx + 0.5f) * (r - l) / grid
+            val y = t + (gy + 0.5f) * (b - t) / grid
+            total++
+            if (d.contains(x, y)) inside++
+        }
+        return if (total == 0) 0f else inside.toFloat() / total
+    }
+
+    /** Safe write rectangle + interior bands from the balloon outline, when one is known. */
+    fun maskGeometryFor(dets: List<Det>?, l: Int, t: Int, r: Int, b: Int): MaskGeometry? {
+        if (dets.isNullOrEmpty() || r <= l || b <= t) return null
+        val cx = (l + r) / 2f
+        val cy = (t + b) / 2f
+        val d = dets.asSequence()
+            .filter { it.label == CLS_BUBBLE && (it.seg != null || it.mask != null) && it.contains(cx, cy) }
+            .minByOrNull { it.area } ?: return null
+        if (maskCoverage(d, l, t, r, b) < 0.52f) return null
+        // Largest centred rectangle that stays inside the outline (sampled).
+        var best: IntArray? = null
+        var bestArea = 0L
+        val steps = 24
+        for (iy in 0..steps) for (ix in 0..steps) {
+            val left = d.l + (d.w * ix / steps / 2)
+            val right = d.r - (d.w * ix / steps / 2)
+            val top = d.t + (d.h * iy / steps / 2)
+            val bottom = d.b - (d.h * iy / steps / 2)
+            if (right - left < 8 || bottom - top < 8) continue
+            var ok = true
+            for (gy in 0..6) {
+                for (gx in 0..6) {
+                    val x = left + (gx + 0.5f) * (right - left) / 7
+                    val y = top + (gy + 0.5f) * (bottom - top) / 7
+                    if (!d.contains(x, y)) { ok = false; break }
+                }
+                if (!ok) break
+            }
+            if (ok) {
+                val area = (right - left).toLong() * (bottom - top)
+                if (area > bestArea) { bestArea = area; best = intArrayOf(left, top, right, bottom) }
+            }
+        }
+        val safe = best ?: return null
+        return MaskGeometry(d, safe, listOf(safe))
     }
 
     /**
@@ -122,6 +208,13 @@ internal object BubbleDetectorCore {
         return if (uni <= 0L) 0f else inter.toFloat() / uni
     }
 
+    private fun containedShare(small: Det, big: Det): Float {
+        val iw = Math.min(small.r, big.r) - Math.max(small.l, big.l)
+        val ih = Math.min(small.b, big.b) - Math.max(small.t, big.t)
+        if (iw <= 0 || ih <= 0 || small.area <= 0L) return 0f
+        return (iw.toLong() * ih).toFloat() / small.area
+    }
+
     /** Joins the detections of overlapping tiles: the same object seen twice is kept once (best score). */
     fun merge(all: List<Det>, maxOut: Int = 150): List<Det> {
         val kept = ArrayList<Det>()
@@ -129,7 +222,7 @@ internal object BubbleDetectorCore {
             var dup = false
             for (k in kept) {
                 if (k.label != d.label) continue
-                if (iou(d, k) > 0.7f) {
+                if (iou(d, k) > 0.5f || containedShare(if (d.area <= k.area) d else k, if (d.area <= k.area) k else d) > 0.85f) {
                     dup = true; break
                 }
             }
@@ -140,15 +233,9 @@ internal object BubbleDetectorCore {
     }
 
     /** Fills a CHW float plane set (R, G, B, each size*size, 0..1) from ARGB pixels (row-major, size*size). */
-    fun fillChw(argb: IntArray, size: Int, out: FloatArray) =
-        fillChw(argb, size, size, out)
-
-    /** Fills RGB planes for a dynamic Koharu input; the image is row-major ARGB. */
-    fun fillChw(argb: IntArray, width: Int, height: Int, out: FloatArray) {
-        val plane = width * height
-        require(width > 0 && height > 0 && argb.size >= plane && out.size >= plane * 3) {
-            "buffer too small for ${width}x${height}"
-        }
+    fun fillChw(argb: IntArray, size: Int, out: FloatArray) {
+        val plane = size * size
+        require(argb.size >= plane && out.size >= plane * 3) { "buffer too small" }
         for (i in 0 until plane) {
             val p = argb[i]
             out[i] = ((p ushr 16) and 0xff) / 255f
@@ -176,205 +263,26 @@ internal object BubbleDetectorCore {
         val d = best ?: return null
         // The lettering must sit (almost) completely inside: otherwise this is a neighbouring or cut-off box.
         if (l < d.l - 4 || r > d.r + 4 || t < d.t - 4 || b > d.b + 4) return null
-        // Keep the legacy size-ratio guard for box-only detections, where it helps reject panel-sized false
-        // alarms. The new YOLO segmentation model emits a balloon class plus an instance mask, so a large real
-        // balloon around a short text line must not be rejected just because its area/text-area ratio is high.
+        // A "bubble" many times larger than its text is a panel-sized false alarm.
         val textArea = Math.max(1L, (r - l).toLong() * (b - t).toLong())
-        if (d.mask == null && (d.r - d.l).toLong() * (d.b - d.t).toLong() > textArea * 40L) return null
-        // Pull the box in a little: the outline and the tail are part of the detector box, round bubbles are not
-        // boxes. With a model mask the pull is larger: the outer cells of the mask follow the balloon's outline,
-        // and translation text that uses them leaves its box over the contour.
-        val k = if (d.mask != null) 0.12f else 0.06f
-        val mw = Math.max(2, ((d.r - d.l) * k).toInt())
-        val mh = Math.max(2, ((d.b - d.t) * k).toInt())
+        if ((d.r - d.l).toLong() * (d.b - d.t).toLong() > textArea * 40L) return null
+        // Pull the box in a little: the outline and the tail are part of the detector box, round bubbles are not boxes.
+        val mw = Math.max(2, ((d.r - d.l) * 0.06f).toInt())
+        val mh = Math.max(2, ((d.b - d.t) * 0.06f).toInt())
         return intArrayOf(
             Math.min(d.l + mw, l), Math.min(d.t + mh, t),
             Math.max(d.r - mw, r), Math.max(d.b - mh, b)
         )
     }
 
-    /** The model mask, expressed in page pixels: a safe text rectangle plus interior cover bands. */
-    class MaskGeometry(val detection: Det, val safe: IntArray, val bands: List<IntArray>)
-
-    /** Fraction of a pixel-space OCR box that the model's instance mask actually contains. */
-    fun maskCoverage(d: Det, l: Int, t: Int, r: Int, b: Int, grid: Int = 7): Float {
-        if (d.mask == null || r <= l || b <= t) return 0f
-        var inside = 0
-        var total = 0
-        for (gy in 0 until grid) for (gx in 0 until grid) {
-            val x = l + (gx + 0.5f) * (r - l) / grid
-            val y = t + (gy + 0.5f) * (b - t) / grid
-            total++
-            if (d.contains(x, y)) inside++
-        }
-        return if (total == 0) 0f else inside.toFloat() / total
-    }
-
-    /**
-     * Reuse the segmentation model's existing mask for translation placement and cover geometry.
-     * This does not generate a second mask: it extracts the largest inscribed rectangle and safe
-     * horizontal bands from the model's binary instance mask.
-     */
-    fun maskGeometryFor(dets: List<Det>?, l: Int, t: Int, r: Int, b: Int): MaskGeometry? {
-        if (dets.isNullOrEmpty() || r <= l || b <= t) return null
-        val cx = (l + r) / 2f
-        val cy = (t + b) / 2f
-        val d = dets.asSequence()
-            .filter { it.label == CLS_BUBBLE && it.mask != null && it.contains(cx, cy) }
-            .minByOrNull { it.area } ?: return null
-        // Refuse a mask that only happens to contain the centre of a neighbouring OCR box.
-        if (maskCoverage(d, l, t, r, b) < 0.52f) return null
-        val mask = d.mask ?: return null
-        val mw = mask.width
-        val mh = mask.height
-        if (mw < 8 || mh < 8 || mask.pixels.size < mw * mh || d.w < 16 || d.h < 16) return null
-
-        // Maximal all-foreground rectangle, in O(mask.width * mask.height), with a monotonic histogram stack.
-        val heights = IntArray(mw)
-        var bestArea = 0
-        var bestL = 0
-        var bestR = 0
-        var bestT = 0
-        var bestB = 0
-        val stack = IntArray(mw + 1)
-        for (y in 0 until mh) {
-            for (x in 0 until mw) {
-                heights[x] = if (mask.pixels[y * mw + x].toInt() != 0) heights[x] + 1 else 0
-            }
-            var top = 0
-            for (x in 0..mw) {
-                val cur = if (x == mw) 0 else heights[x]
-                while (top > 0 && heights[stack[top - 1]] > cur) {
-                    val bar = stack[--top]
-                    val hRect = heights[bar]
-                    val left = if (top == 0) 0 else stack[top - 1] + 1
-                    val width = x - left
-                    val area = width * hRect
-                    if (area > bestArea) {
-                        bestArea = area
-                        bestL = left; bestR = x
-                        bestT = y - hRect + 1; bestB = y + 1
-                    }
-                }
-                stack[top++] = x
-            }
-        }
-        if (bestArea <= 0) return null
-        // Inset one low-resolution mask cell so antialiasing/quantisation cannot include the outline.
-        val sl = bestL + 1
-        val sr = bestR - 1
-        val st = bestT + 1
-        val sb = bestB - 1
-        if (sr - sl < mw * 0.18f || sb - st < mh * 0.12f) return null
-        val safe = intArrayOf(
-            d.l + kotlin.math.ceil(sl * d.w.toDouble() / mw).toInt(),
-            d.t + kotlin.math.ceil(st * d.h.toDouble() / mh).toInt(),
-            d.l + kotlin.math.floor(sr * d.w.toDouble() / mw).toInt(),
-            d.t + kotlin.math.floor(sb * d.h.toDouble() / mh).toInt()
-        )
-        if (safe[2] - safe[0] < 12 || safe[3] - safe[1] < 12) return null
-        val safeArea = (safe[2] - safe[0]).toLong() * (safe[3] - safe[1])
-        if (safeArea * 5L < d.area) return null
-        // A single band set per mask row is a safe fallback for strongly curved/irregular balloons.
-        // The 64x64 model mask can therefore still provide a contour-shaped cover when a 28-band compression
-        // would otherwise fail and the writer fall back to a rectangular patch.
-        val bands = maskBands(d, maxBands = 64)
-        if (bands.isEmpty()) return null
-        return MaskGeometry(d, safe, bands)
-    }
-
-    /**
-     * Compress the model's binary mask into horizontal rectangles which stay inside each row-run.
-     *
-     * The writer paints these rectangles with the balloon's flat fill colour. Two rules keep that paint off the
-     * balloon OUTLINE, which is the most visible art on the page:
-     *
-     *  - a run keeps a margin from its own mask edge (left and right), so the anti-aliased row boundary of the
-     *    mask - where the contour usually is - is never inside a rectangle;
-     *  - a run that reaches the horizontal edge of the mask CELLS is not a fill area but the balloon outline
-     *    itself seen edge-on, so it is skipped instead of being painted.
-     */
-    private fun maskBands(d: Det, maxBands: Int): List<IntArray> {
-        val mask = d.mask ?: return emptyList()
-        val mw = mask.width
-        val mh = mask.height
-        if (mw < 2 || mh < 2 || mask.pixels.size < mw * mh) return emptyList()
-        val rows = ArrayList<IntArray>(mh)
-        for (y in 0 until mh) {
-            val runs = ArrayList<Int>()
-            var x = 0
-            while (x < mw) {
-                if (mask.pixels[y * mw + x].toInt() == 0) { x++; continue }
-                val start = x
-                while (x < mw && mask.pixels[y * mw + x].toInt() != 0) x++
-                if (x - start >= 2) {
-                    // One mask cell in from each side. The model's 64x64 mask cell covers many page pixels, so
-                    // this is a proportional inset that stays meaningful at every box size.
-                    val innerL = start + 1
-                    val innerR = x - 1
-                    if (innerR - innerL >= 2) { runs.add(innerL); runs.add(innerR) }
-                }
-            }
-            rows.add(runs.toIntArray())
-        }
-        for (tol in 1..10) {
-            val out = ArrayList<IntArray>()
-            var groupStart = -1
-            var active: IntArray? = null
-            fun flush(endY: Int) {
-                val cur = active ?: return
-                var i = 0
-                while (i + 1 < cur.size) {
-                    val pxL = d.l + kotlin.math.ceil(cur[i] * d.w.toDouble() / mw).toInt()
-                    val pxR = d.l + kotlin.math.floor(cur[i + 1] * d.w.toDouble() / mw).toInt()
-                    // Keep a small vertical inset as well as the horizontal run inset. Low-resolution
-                    // mask-cell edges are uncertain; inset only the band edges, never fill right to the contour.
-                    val pxT = d.t + kotlin.math.ceil((groupStart + 0.1) * d.h.toDouble() / mh).toInt()
-                    val pxB = d.t + kotlin.math.floor((endY - 0.1) * d.h.toDouble() / mh).toInt()
-                    if (pxR - pxL >= 2 && pxB - pxT >= 2) out.add(intArrayOf(pxL, pxT, pxR, pxB))
-                    i += 2
-                }
-                active = null
-            }
-            for (y in 0 until mh) {
-                val row = rows[y]
-                val cur = active
-                var compatible = cur != null && cur.size == row.size && row.isNotEmpty()
-                if (compatible && cur != null) {
-                    var i = 0
-                    while (i + 1 < row.size) {
-                        if (kotlin.math.abs(row[i] - cur[i]) > tol ||
-                            kotlin.math.abs(row[i + 1] - cur[i + 1]) > tol) {
-                            compatible = false
-                            break
-                        }
-                        i += 2
-                    }
-                }
-                if (compatible && cur != null) {
-                    var i = 0
-                    while (i + 1 < row.size) {
-                        cur[i] = maxOf(cur[i], row[i])
-                        cur[i + 1] = minOf(cur[i + 1], row[i + 1])
-                        i += 2
-                    }
-                    if ((0 until cur.size step 2).any { cur[it + 1] - cur[it] < 2 }) {
-                        flush(y)
-                        active = if (row.isNotEmpty()) row.copyOf() else null
-                        groupStart = y
-                    }
-                } else {
-                    flush(y)
-                    if (row.isNotEmpty()) {
-                        active = row.copyOf()
-                        groupStart = y
-                    }
-                }
-            }
-            flush(mh)
-            if (out.size in 1..maxBands) return out
-        }
-        return emptyList()
+    /** Share (0..1) of the rectangle [l,t,r,b] that lies inside the box [box] = (l,t,r,b). */
+    fun shareInside(l: Int, t: Int, r: Int, b: Int, box: IntArray): Float {
+        val area = (r - l).toLong() * (b - t)
+        if (area <= 0L) return 0f
+        val iw = Math.min(r, box[2]) - Math.max(l, box[0])
+        val ih = Math.min(b, box[3]) - Math.max(t, box[1])
+        if (iw <= 0 || ih <= 0) return 0f
+        return (iw.toLong() * ih).toFloat() / area
     }
 
     /** Smallest bubble-like box (bubble / text_bubble) around the point, or null. */
@@ -393,13 +301,24 @@ internal object BubbleDetectorCore {
      * True when the detector says the two points are inside DIFFERENT speech bubbles: lines of two bubbles must never be
      * joined into one sentence. Unknown (no detection around one of them) is never a veto.
      */
+    /** True when point (x,y) is not part of balloon [d]: outside its mask, or clearly (> 10 px) outside its box. */
+    private fun outsideBalloon(d: Det, x: Float, y: Float): Boolean {
+        if (d.seg != null) return true
+        val dx = Math.max(0f, Math.max(d.l - x, x - d.r))
+        val dy = Math.max(0f, Math.max(d.t - y, y - d.b))
+        return dx > 10f || dy > 10f
+    }
+
     fun inDifferentBubbles(dets: List<Det>?, ax: Float, ay: Float, bx: Float, by: Float): Boolean {
         if (dets == null) return false
         // Use the real "bubble" (outline) boxes only: text_bubble boxes can legitimately be split per text column.
         val a = containerAt(dets, ax, ay)
         val b = containerAt(dets, bx, by)
         if (a != null && b != null) return a !== b
-        if (a != null || b != null) return false
+        // With a real balloon MASK the outline is exact: lettering inside the balloon and a small whisper / note next to
+        // it OUTSIDE the outline are two texts (they used to be glued under one marker).
+        if (a != null) return outsideBalloon(a, bx, by)
+        if (b != null) return outsideBalloon(b, ax, ay)
         // Neither piece is inside a speech bubble: free lettering (captions, labels, notes on artwork). If each one
         // sits in a text_free box and no single box holds both, they are separate texts.
         var inA = false
@@ -433,5 +352,42 @@ internal object BubbleDetectorCore {
         if (bubbleAt(dets, x, y) != null) return false
         for (d in dets) if (d.label == CLS_TEXT_FREE && d.contains(x, y)) return true
         return false
+    }
+
+    /** How the masks were merged into the main detector's list (for the log). */
+    class MergeStats(val attached: Int, val maskOnly: Int, val boxOnly: Int)
+
+    /**
+     * Gives the main detector's balloon boxes their real outline. A mask whose box matches a main-detector balloon
+     * (IoU >= 0.4, or the mask centre lies in that box) is attached to it; a mask the main detector missed is added as a
+     * balloon of its own. Lettering classes (text_bubble / text_free) are never touched: the mask model only knows balloons.
+     */
+    fun attachMasks(dets: List<Det>, segs: List<BubbleSegCore.Seg>): Pair<List<Det>, MergeStats> {
+        val out = ArrayList<Det>(dets.size + segs.size)
+        val used = BooleanArray(segs.size)
+        var attached = 0
+        for (d in dets) {
+            if (d.label != CLS_BUBBLE) { out.add(d); continue }
+            var best = -1; var bestIou = 0f
+            for ((i, s) in segs.withIndex()) {
+                if (used[i]) continue
+                val iw = Math.min(d.r, s.r) - Math.max(d.l, s.l)
+                val ih = Math.min(d.b, s.b) - Math.max(d.t, s.t)
+                if (iw <= 0 || ih <= 0) continue
+                val inter = iw.toLong() * ih
+                val uni = d.area + s.w.toLong() * s.h - inter
+                val v = if (uni <= 0L) 0f else inter.toFloat() / uni
+                if (v > bestIou) { bestIou = v; best = i }
+            }
+            if (best >= 0 && bestIou >= 0.4f) {
+                used[best] = true; attached++
+                val s = segs[best]
+                out.add(Det(CLS_BUBBLE, d.score, d.l, d.t, d.r, d.b, s))
+            } else out.add(d)
+        }
+        var maskOnly = 0
+        for ((i, s) in segs.withIndex()) if (!used[i]) { maskOnly++; out.add(Det(CLS_BUBBLE, s.score, s.l, s.t, s.r, s.b, s)) }
+        val boxOnly = dets.count { it.label == CLS_BUBBLE } - attached
+        return Pair(out, MergeStats(attached, maskOnly, boxOnly))
     }
 }
