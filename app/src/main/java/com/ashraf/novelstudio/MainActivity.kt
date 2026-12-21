@@ -7598,19 +7598,39 @@ return t.length>=40?'TXT:'+t:'';
                 return
             }
             val target = if (dir == "next") base.next else base.prev
-            val webNovel = base.url.contains("webnovel.com/", ignoreCase = true)
 
-            if (target != null && adjacentUrlIsSafe(currentUrl, target)) {
-                // Extension-style fast path: use the adjacent chapter URL
-                // already discovered from the rendered DOM. This also works
-                // for WebNovel and avoids opening /catalog on every Next click.
-                wipeStale(clearNovelDom = true)
-                navToken = token
-                loadAndWait(target, token, base)
+            fun fallback() {
+                if (token != navToken) return
+                if (target != null && adjacentUrlIsSafe(currentUrl, target)) {
+                    // Extension-style fast path: use the adjacent chapter URL
+                    // already discovered from the rendered DOM. This also works
+                    // for WebNovel and avoids opening /catalog on every Next click.
+                    wipeStale(clearNovelDom = true)
+                    navToken = token
+                    loadAndWait(target, token, base)
+                } else {
+                    // Only fall back to the site's own navigation when the
+                    // extractor could not discover an adjacent URL.
+                    clickAndWait(dir, base, token)
+                }
+            }
+
+            // Catalog path (like WebNovel): open the site's chapter catalog,
+            // find the current entry, take exactly the next one. For JS/SPA
+            // readers whose URL carries no chapter number (fanqie
+            // /reader/<opaque id>) the catalog is the primary path, because
+            // extractor-found links and button hunting are what kept
+            // skipping/failing there. On ordinary sites it is the strong
+            // fallback before button hunting. Novel543/Qidian/WebNovel keep
+            // their own paths above/in fallback and are not touched.
+            val opaqueUrl = chapterNo(base.url) == null
+            val catalogEligible = !base.url.contains("webnovel.com/", ignoreCase = true) &&
+                !novel543System.matches(base.url) && !qidianSystem.matches(base.url) &&
+                !wtrLabSystem.matches(base.url)
+            if (catalogEligible && (opaqueUrl || target == null)) {
+                tryCatalogNav(dir, base, token) { fallback() }
             } else {
-                // Only fall back to the site's own navigation when the
-                // extractor could not discover an adjacent URL.
-                clickAndWait(dir, base, token)
+                fallback()
             }
         }
 
@@ -7785,6 +7805,53 @@ return t.length>=40?'TXT:'+t:'';
                 toast("❌ The next chapter did not load")
             }
         }, 8000)
+    }
+
+    /**
+     * Catalog-based Next/Prev: repeatedly asks CatalogNav for the entry after
+     * the current chapter in the site's own catalog. "opened"/"scroll" mean
+     * the catalog drawer was opened or scrolled toward the current chapter
+     * (long/virtualised lists are walked a step at a time, never fully
+     * loaded); retries are bounded. Any failure calls [onFail] exactly once.
+     */
+    private fun tryCatalogNav(dir: String, base: Chapter, token: Int, onFail: () -> Unit) {
+        var attempts = 0
+        var scrolls = 0
+        fun attempt() {
+            if (token != navToken) return
+            attempts++
+            novelWv.evaluateJavascript(
+                CatalogNav.pickScript(dir, base.url, base.title, base.number)
+            ) { raw ->
+                if (token != navToken) return@evaluateJavascript
+                val r = decode(raw).trim()
+                when {
+                    r.startsWith("href:") -> {
+                        val target = r.removePrefix("href:")
+                        if (adjacentUrlIsSafe(base.url, target) &&
+                            cleanUrl(target) != cleanUrl(base.url)
+                        ) {
+                            wipeStale(clearNovelDom = true)
+                            navToken = token
+                            loadAndWait(target, token, base)
+                        } else {
+                            onFail()
+                        }
+                    }
+                    r == "clicked" -> followNavClick(base.url, base, token)
+                    r == "edge" -> {
+                        hideNavLoading()
+                        toast("ℹ️ No more chapters")
+                    }
+                    (r == "opened" || r == "scroll") && attempts < 14 && scrolls < 8 -> {
+                        if (r == "scroll") scrolls++
+                        handler.postDelayed({ if (token == navToken) attempt() }, 450L)
+                    }
+                    else -> onFail()
+                }
+            }
+        }
+        attempt()
     }
 
     // No usable link in the page (JS "Next" button, e.g. webnovel.com): click the site's own button
