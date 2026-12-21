@@ -27,6 +27,7 @@ import java.net.URLEncoder
  * variables are provided: QUERY (search text), BOOK_URL and CHAPTER_URL.
  * It must `return` one of:
  *   search:   [{title, url, cover, author}, ...]
+ *   popular / latest (Browse, no search text): same book list shape
  *   chapters: [{title, url}, ...]            oldest first
  *   pages:    {title, images: [url, ...]}    webtoon/manga chapter
  *             {title, text: "para\n\npara"}  novel chapter
@@ -49,6 +50,12 @@ data class SourceDef(
     var scriptSearch: String,
     var scriptChapters: String,
     var scriptPages: String,
+    /** Browse: the site's popular / latest list page. Blank = the source has no such list. */
+    var popularUrl: String = "",
+    var latestUrl: String = "",
+    /** Browse scripts; blank = reuse scriptSearch with an empty QUERY on the list page. */
+    var scriptPopular: String = "",
+    var scriptLatest: String = "",
     var builtin: Boolean = false,
     var enabled: Boolean = true
 ) {
@@ -57,6 +64,8 @@ data class SourceDef(
         put("baseUrl", baseUrl); put("searchUrl", searchUrl)
         put("scriptSearch", scriptSearch); put("scriptChapters", scriptChapters)
         put("scriptPages", scriptPages); put("builtin", builtin); put("enabled", enabled)
+        put("popularUrl", popularUrl); put("latestUrl", latestUrl)
+        put("scriptPopular", scriptPopular); put("scriptLatest", scriptLatest)
     }
 
     companion object {
@@ -74,6 +83,13 @@ data class SourceDef(
                 scriptSearch = o.optString("scriptSearch", SourceScripts.genericSearch),
                 scriptChapters = o.optString("scriptChapters", SourceScripts.genericChapters),
                 scriptPages = o.optString("scriptPages", SourceScripts.genericPages(kind)),
+                // Older stored sources have no Browse fields: a custom source
+                // browses its home page with the generic harvester; installed
+                // store sources get their curated lists merged in SourceStore.all.
+                popularUrl = o.optString("popularUrl", base),
+                latestUrl = o.optString("latestUrl", ""),
+                scriptPopular = o.optString("scriptPopular", ""),
+                scriptLatest = o.optString("scriptLatest", ""),
                 builtin = o.optBoolean("builtin", false),
                 enabled = o.optBoolean("enabled", true)
             )
@@ -214,6 +230,44 @@ return (j.data||[]).map(function(m){
 }).filter(function(b){return b.title;});
 """
 
+    // Browse lists: most-followed = Popular, newest chapter = Latest.
+    // Verified live 2026-12-21 against api.mangadex.org (200, cover_art included).
+    const val mangadexPopular = """
+var u='https://api.mangadex.org/manga?limit=30&order[followedCount]=desc'
+  +'&includes[]=cover_art&includes[]=author'
+  +'&contentRating[]=safe&contentRating[]=suggestive&contentRating[]=erotica';
+var j=await (await fetch(u)).json();
+function pickTitle(t){if(!t)return '';return t.en||t['ja-ro']||t['ko-ro']||t.zh||Object.values(t)[0]||'';}
+return (j.data||[]).map(function(m){
+  var cover='',author='';
+  (m.relationships||[]).forEach(function(r){
+    if(r.type==='cover_art'&&r.attributes&&r.attributes.fileName)
+      cover='https://uploads.mangadex.org/covers/'+m.id+'/'+r.attributes.fileName+'.256.jpg';
+    if(r.type==='author'&&r.attributes&&r.attributes.name)author=r.attributes.name;
+  });
+  return {title:pickTitle(m.attributes&&m.attributes.title),
+          url:'https://mangadex.org/title/'+m.id,cover:cover,author:author};
+}).filter(function(b){return b.title;});
+"""
+
+    const val mangadexLatest = """
+var u='https://api.mangadex.org/manga?limit=30&order[latestUploadedChapter]=desc'
+  +'&includes[]=cover_art&includes[]=author'
+  +'&contentRating[]=safe&contentRating[]=suggestive&contentRating[]=erotica';
+var j=await (await fetch(u)).json();
+function pickTitle(t){if(!t)return '';return t.en||t['ja-ro']||t['ko-ro']||t.zh||Object.values(t)[0]||'';}
+return (j.data||[]).map(function(m){
+  var cover='',author='';
+  (m.relationships||[]).forEach(function(r){
+    if(r.type==='cover_art'&&r.attributes&&r.attributes.fileName)
+      cover='https://uploads.mangadex.org/covers/'+m.id+'/'+r.attributes.fileName+'.256.jpg';
+    if(r.type==='author'&&r.attributes&&r.attributes.name)author=r.attributes.name;
+  });
+  return {title:pickTitle(m.attributes&&m.attributes.title),
+          url:'https://mangadex.org/title/'+m.id,cover:cover,author:author};
+}).filter(function(b){return b.title;});
+"""
+
     const val mangadexChapters = """
 var id=(BOOK_URL.match(/title\/([0-9a-f-]{36})/)||[])[1];
 if(!id)throw new Error('MangaDex book id not found in URL');
@@ -286,6 +340,25 @@ if(f){
   }
 }
 return [];
+"""
+
+    // Browse: harvest the home page's book links only (no search-form fallback).
+    const val novel543Browse = """
+var seen={},out=[];
+var links=document.querySelectorAll('a[href]');
+for(var i=0;i<links.length&&out.length<40;i++){
+  var a=links[i],href=a.getAttribute('href')||'';
+  var m=href.match(/\/(\d{6,})\/?$/);
+  if(!m)continue;
+  var t=(a.innerText||a.textContent||'').trim().replace(/\s+/g,' ');
+  var img=a.querySelector('img')||(a.parentElement?a.parentElement.querySelector('img'):null);
+  if(img&&img.alt&&t.length<2)t=img.alt.trim();
+  if(t.length<2||seen[m[1]])continue;
+  seen[m[1]]=1;
+  out.push({title:t,url:new URL('/'+m[1]+'/',location.href).href,
+            cover:img?(img.src||img.getAttribute('data-src')||''):'',author:''});
+}
+return out;
 """
 
     const val novel543Chapters = """
@@ -402,6 +475,8 @@ object SourceStore {
             scriptSearch = SourceScripts.novel543Search,
             scriptChapters = SourceScripts.novel543Chapters,
             scriptPages = SourceScripts.novel543Pages,
+            popularUrl = "https://www.novel543.com/",
+            scriptPopular = SourceScripts.novel543Browse,
             builtin = true
         ),
         SourceDef(
@@ -411,6 +486,8 @@ object SourceStore {
             scriptSearch = SourceScripts.royalRoadSearch,
             scriptChapters = SourceScripts.royalRoadChapters,
             scriptPages = SourceScripts.royalRoadPages,
+            popularUrl = "https://www.royalroad.com/fictions/best-rated",
+            latestUrl = "https://www.royalroad.com/fictions/latest-updates",
             builtin = true
         ),
         SourceDef(
@@ -420,6 +497,10 @@ object SourceStore {
             scriptSearch = SourceScripts.mangadexSearch,
             scriptChapters = SourceScripts.mangadexChapters,
             scriptPages = SourceScripts.mangadexPages,
+            popularUrl = "https://mangadex.org/",
+            latestUrl = "https://mangadex.org/",
+            scriptPopular = SourceScripts.mangadexPopular,
+            scriptLatest = SourceScripts.mangadexLatest,
             builtin = true
         )
     )
@@ -448,6 +529,17 @@ object SourceStore {
     fun all(ctx: Context): List<SourceDef> {
         val disabled = disabledIds(ctx)
         val list = builtins() + userSources(ctx)
+        // Store sources installed before Browse existed have no list pages in
+        // their stored JSON: merge the catalog's curated Browse fields in.
+        val catalogById = SourceCatalog.all.associateBy { it.id }
+        list.forEach { src ->
+            catalogById[src.id]?.let { entry ->
+                src.popularUrl = entry.popularUrl
+                src.latestUrl = entry.latestUrl
+                src.scriptPopular = entry.scriptPopular
+                src.scriptLatest = entry.scriptLatest
+            }
+        }
         list.forEach { if (it.id in disabled) it.enabled = false }
         return list
     }
@@ -674,6 +766,45 @@ ${job.script}
                 }
             } catch (e: Exception) {
                 done(emptyList(), "The source returned unreadable results")
+                return@Job
+            }
+            done(books, null)
+        })
+    }
+
+    /**
+     * Browse without searching: the source's popular (or latest) list page,
+     * harvested by its browse script (or its search script with an empty
+     * query, which every built-in/store harvester treats as "list all").
+     */
+    fun browse(ctx: Context, source: SourceDef, latest: Boolean, done: (List<SourceBook>, String?) -> Unit) {
+        val url = if (latest) source.latestUrl else source.popularUrl
+        if (url.isBlank()) {
+            done(emptyList(), source.name + " does not provide a " +
+                (if (latest) "Latest" else "Popular") + " list. Use search for this source.")
+            return
+        }
+        val script = (if (latest) source.scriptLatest else source.scriptPopular)
+            .ifBlank { source.scriptSearch }
+        enqueue(ctx, Job(url, script, "", "", "") { result, error ->
+            if (error != null || result == null) {
+                done(emptyList(), error ?: "Could not load the list from ${source.name}")
+                return@Job
+            }
+            val books = ArrayList<SourceBook>()
+            try {
+                val arr = JSONArray(result)
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val title = o.optString("title").trim()
+                    val bookUrl = o.optString("url").trim()
+                    if (title.isEmpty() || !bookUrl.startsWith("http")) continue
+                    if (books.any { it.url == bookUrl }) continue
+                    books.add(SourceBook(source.id, source.kind, title, bookUrl,
+                        o.optString("cover").trim(), o.optString("author").trim()))
+                }
+            } catch (e: Exception) {
+                done(emptyList(), "The source returned an unreadable list")
                 return@Job
             }
             done(books, null)

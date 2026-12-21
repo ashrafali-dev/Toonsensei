@@ -15,6 +15,14 @@ package com.ashraf.novelstudio
  * long-standing page structure and are honestly marked not yet
  * phone-verified in the store list. Bato.to (closed) and sto.cx (parked
  * domain) were checked and left out.
+ *
+ * Browse lists (2026-12-21): popular/latest URLs were checked live from the
+ * build sandbox where the site answered (Asura, Flame, WEBTOON ranking +
+ * daily schedule, WuxiaWorld, NovelBin popular); the rest follow each site's
+ * long-standing list-page addresses and are phone-unverified like their
+ * search scripts. A blank latestUrl means no known Latest list page; the
+ * Browse screen says so instead of showing the Popular list under a wrong
+ * label. Browse reuses each entry's search harvester with an empty query.
  */
 object SourceCatalog {
 
@@ -29,13 +37,20 @@ object SourceCatalog {
         val note: String,
         val scriptSearch: String,
         val scriptChapters: String,
-        val scriptPages: String
+        val scriptPages: String,
+        /** Browse list pages; blank = the site has no such list we know of. */
+        val popularUrl: String = "",
+        val latestUrl: String = "",
+        val scriptPopular: String = "",
+        val scriptLatest: String = ""
     ) {
         fun toSourceDef(): SourceDef = SourceDef(
             id = id, name = name, kind = kind, lang = lang,
             baseUrl = baseUrl, searchUrl = searchUrl,
             scriptSearch = scriptSearch, scriptChapters = scriptChapters,
-            scriptPages = scriptPages, builtin = false, enabled = true
+            scriptPages = scriptPages, popularUrl = popularUrl, latestUrl = latestUrl,
+            scriptPopular = scriptPopular, scriptLatest = scriptLatest,
+            builtin = false, enabled = true
         )
     }
 
@@ -47,6 +62,8 @@ object SourceCatalog {
             kind = SourceKind.WEBTOON, lang = "en",
             baseUrl = "https://asurascans.com/",
             searchUrl = "https://asurascans.com/browse/comics?search={query}",
+            popularUrl = "https://asurascans.com/browse/comics",
+            latestUrl = "https://asurascans.com/browse/comics?sort=latest",
             verified = true,
             note = "Partially verified live; some steps need phone check",
             scriptSearch = """
@@ -100,6 +117,7 @@ return {title:(document.title||'').replace(/\s*[-|].*${'$'}/,'').trim(),images:i
             kind = SourceKind.WEBTOON, lang = "en",
             baseUrl = "https://flamecomics.xyz/",
             searchUrl = "https://flamecomics.xyz/browse?search={query}",
+            popularUrl = "https://flamecomics.xyz/browse",
             verified = true,
             note = "",
             scriptSearch = """
@@ -172,6 +190,8 @@ return {title:(document.title||'').replace(/\s*[-|].*${'$'}/,'').trim(),images:i
             kind = SourceKind.WEBTOON, lang = "en",
             baseUrl = "https://www.webtoons.com/en/",
             searchUrl = "https://m.webtoons.com/en/search?keyword={query}",
+            popularUrl = "https://www.webtoons.com/en/ranking",
+            latestUrl = "https://m.webtoons.com/en/dailySchedule",
             verified = true,
             note = "Partially verified live; some steps need phone check",
             scriptSearch = """
@@ -232,6 +252,7 @@ return {title:h?(h.innerText||'').trim():'',images:imgs};
             kind = SourceKind.WEBTOON, lang = "en",
             baseUrl = "https://tapas.io/",
             searchUrl = "https://m.tapas.io/search?q={query}",
+            popularUrl = "https://tapas.io/comics",
             verified = true,
             note = "",
             scriptSearch = """
@@ -279,6 +300,8 @@ return {title:(document.title||'').replace(/^Read\s+/,'').replace(/\s*\|.*${'$'}
             kind = SourceKind.WEBTOON, lang = "en",
             baseUrl = "https://manhwatop.com/",
             searchUrl = "https://manhwatop.com/?s={query}&post_type=wp-manga",
+            popularUrl = "https://manhwatop.com/manga/?m_orderby=views",
+            latestUrl = "https://manhwatop.com/manga/?m_orderby=latest",
             verified = false,
             note = "Not yet phone-verified",
             scriptSearch = """
@@ -327,6 +350,7 @@ return {title:(document.title||'').trim(),images:imgs};
             kind = SourceKind.WEBTOON, lang = "en",
             baseUrl = "https://reaper-scans.com/",
             searchUrl = "https://reaper-scans.com/comics?search={query}",
+            popularUrl = "https://reaper-scans.com/comics",
             verified = false,
             note = "Not yet phone-verified",
             scriptSearch = """
@@ -380,6 +404,7 @@ return {title:(document.title||'').trim(),images:imgs};
             kind = SourceKind.NOVEL, lang = "en",
             baseUrl = "https://www.wuxiaworld.com/",
             searchUrl = "https://www.wuxiaworld.com/novels",
+            popularUrl = "https://www.wuxiaworld.com/novels",
             verified = true,
             note = "Partially verified live; some steps need phone check",
             scriptSearch = """
@@ -430,6 +455,7 @@ return {title:h?(h.innerText||'').trim():(document.title||'').trim(),text:lines.
             kind = SourceKind.NOVEL, lang = "en",
             baseUrl = "https://novelbin.com/",
             searchUrl = "https://novelbin.com/search?keyword={query}",
+            popularUrl = "https://novelbin.com/sort/novelbin-popular",
             verified = true,
             note = "",
             scriptSearch = """
@@ -486,6 +512,8 @@ return {title:h?(h.innerText||'').trim():(document.title||'').trim(),text:lines.
             kind = SourceKind.NOVEL, lang = "en",
             baseUrl = "https://novelfull.com/",
             searchUrl = "https://novelfull.com/search?keyword={query}",
+            popularUrl = "https://novelfull.com/most-popular",
+            latestUrl = "https://novelfull.com/latest-release-novel",
             verified = false,
             note = "Not yet phone-verified",
             scriptSearch = """
@@ -532,6 +560,8 @@ return {title:(document.title||'').trim(),text:lines.join('\n\n')};
             kind = SourceKind.NOVEL, lang = "en",
             baseUrl = "https://www.scribblehub.com/",
             searchUrl = "https://www.scribblehub.com/?s={query}&post_type=fictionposts",
+            popularUrl = "https://www.scribblehub.com/series-ranking/",
+            latestUrl = "https://www.scribblehub.com/latest-series/",
             verified = false,
             note = "Not yet phone-verified",
             scriptSearch = """
@@ -579,6 +609,7 @@ return {title:h?(h.innerText||'').trim():(document.title||'').trim(),text:lines.
             kind = SourceKind.NOVEL, lang = "zh",
             baseUrl = "https://www.xiaoshuo.com.tw/",
             searchUrl = "https://www.xiaoshuo.com.tw/",
+            popularUrl = "https://www.xiaoshuo.com.tw/",
             verified = true,
             note = "Partially verified live; some steps need phone check",
             scriptSearch = """
@@ -625,6 +656,7 @@ return {title:(document.title||'').replace(/\s*-\s*繁體小說網.*${'$'}/,'').
             kind = SourceKind.NOVEL, lang = "zh",
             baseUrl = "https://czbooks.net/",
             searchUrl = "https://czbooks.net/search?q={query}",
+            popularUrl = "https://czbooks.net/",
             verified = false,
             note = "Not yet phone-verified",
             scriptSearch = """
@@ -674,6 +706,7 @@ return {title:(document.title||'').trim(),text:lines.join('\n\n')};
             kind = SourceKind.NOVEL, lang = "zh",
             baseUrl = "https://fanqienovel.com/",
             searchUrl = "https://fanqienovel.com/search/{query}",
+            popularUrl = "https://fanqienovel.com/",
             verified = false,
             note = "Not yet phone-verified",
             scriptSearch = """
@@ -726,6 +759,7 @@ return {title:h?(h.innerText||'').trim():(document.title||'').trim(),text:lines.
             kind = SourceKind.NOVEL, lang = "zh",
             baseUrl = "https://www.qidian.com/",
             searchUrl = "https://www.qidian.com/search?kw={query}",
+            popularUrl = "https://www.qidian.com/rank/",
             verified = false,
             note = "Not yet phone-verified",
             scriptSearch = """
