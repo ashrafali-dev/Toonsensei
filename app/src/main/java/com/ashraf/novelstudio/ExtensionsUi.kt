@@ -5,17 +5,15 @@ import android.app.AlertDialog
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.Outline
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.graphics.drawable.StateListDrawable
-import android.text.Editable
-import android.text.TextWatcher
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.text.Editable
 import android.text.InputType
 import android.text.TextUtils
+import android.text.TextWatcher
 import android.util.LruCache
 import android.view.Gravity
 import android.view.View
@@ -25,17 +23,20 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executors
+import kotlin.math.floor
 
-/** Cover thumbnails for library/search rows: memory cache, fetched off the main thread. */
+/** Cover thumbnails for library/browse/search: memory cache, fetched off the main thread. */
 object CoverLoader {
     private val mem = LruCache<String, Bitmap>(120)
     private val pool = Executors.newFixedThreadPool(3)
@@ -53,9 +54,6 @@ object CoverLoader {
                 c.readTimeout = 8000
                 c.instanceFollowRedirects = true
                 c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14; Mobile)")
-                // WEBTOON covers need a webtoons.com Referer or the CDN refuses.
-                if (url.contains("pstatic.net") || url.contains("webtoon-phinf"))
-                    c.setRequestProperty("Referer", "https://www.webtoons.com/")
                 if (c.responseCode != 200) { c.disconnect(); null } else {
                     val bytes = c.inputStream.use { it.readBytes() }
                     c.disconnect()
@@ -71,16 +69,17 @@ object CoverLoader {
 }
 
 /**
- * Extensions home, Mihon-style: a plain top app bar, thin Novel | Webtoon
- * underline tabs, a slim search field that only searches the enabled
- * extension sources (never Google), cover grids for books, and a small
- * icon+label bottom navigation bar (Updates / Library / Extensions /
- * Workspace). This is the only screen without the reading dock; opening a
- * chapter brings the dock back (see MainActivity.openExtChapter).
+ * Extensions home. Opens on Browse: the Popular list of every installed and
+ * enabled source for the current kind, as a cover grid, no search needed.
+ * Sections are Browse | Updates | Library | Extensions (underline tabs);
+ * Novel | Webtoon is a small segmented switch in the app bar; search expands
+ * from its icon and only searches the enabled extension sources (never
+ * Google); the Extensions | Workspace bar is pinned at the bottom. This is
+ * the only screen without the reading dock; opening a chapter brings the
+ * dock back (see MainActivity.openExtChapter).
  *
- * Accent is restrained: it colours selected icons/labels, tab underlines and
- * small text actions only -- no full-width accent-filled buttons. No
- * animation anywhere; every state change applies immediately.
+ * No animation anywhere: loading is a static placeholder plus plain text,
+ * and every state change is applied immediately.
  *
  * Section layout follows Mihon's library/updates/extensions structure
  * (Apache-2.0); the code here is original.
@@ -95,215 +94,198 @@ class ExtensionsView(private val ctx: Context) : FrameLayout(ctx) {
 
     private val mp = ViewGroup.LayoutParams.MATCH_PARENT
     private val wc = ViewGroup.LayoutParams.WRAP_CONTENT
-    // System sans (Roboto) only, forced -- no decorative font on this screen.
-    private val bold: Typeface = Typeface.create("sans-serif", Typeface.BOLD)
+    private val bold: Typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
     private val medium: Typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
     private val regular: Typeface = Typeface.create("sans-serif", Typeface.NORMAL)
 
-    // Design spec colours (this screen only; the dock/reader keep UiTheme).
-    private val cBg = 0xFF111318.toInt()
-    private val cSheet = 0xFF1B1E24.toInt()
-    private val cContainer = 0xFF22262F.toInt()
-    private val cOutline = 0xFF2A2E36.toInt()
-    private val cAccent = 0xFF8AB4F8.toInt()
-    private val cIndicator = 0xFF2A3448.toInt()
-    private val cText = 0xFFE3E2E6.toInt()
-    private val cMuted = 0xFF9AA0A6.toInt()
-
-    /** Pressed state: instant background change, no ripple. */
-    private fun pressedBg(radiusDp: Int = 8, normal: Int = 0): StateListDrawable =
-        StateListDrawable().apply {
-            addState(intArrayOf(android.R.attr.state_pressed),
-                Glass.solid(ctx, cContainer, radiusDp))
-            addState(intArrayOf(), if (normal != 0) Glass.solid(ctx, normal, radiusDp)
-                else Glass.solid(ctx, 0, radiusDp))
-        }
+    /** Accent at 18% for the ON toggle and Add to Library; never a big blue fill. */
+    private val accentTint = 0x2E8AB4F8
 
     private var kind = SourceKind.NOVEL
     private var section = Section.BROWSE
-    private var returnSection = Section.BROWSE
-    private var browseLatest = false
-    private var browseSections: List<BrowseSection> = emptyList()
-    private var browseKey = ""
     private var detailBook: SourceBook? = null
     private var detailChapters: List<SourceChapter> = emptyList()
     private var detailLoading = false
     private var detailError = ""
+    private var detailReturnSection = Section.BROWSE
     private var latestFirst = true
     private var searchToken = 0
     private var checkingUpdates = false
     private var detailDownloaded: Set<String> = emptySet()
     private var downloading = false
+    private var downloadProgress = ""
     private var autoCheckDone = false
+
+    // Browse feed state. Results are cached per kind + feed + source so
+    // switching sections (or coming back from Workspace) does not refetch:
+    // a good list is reused for 30 minutes, a failure or an empty list for
+    // 2 minutes (an empty "success" usually means the list page changed
+    // under the harvester; then it retries on its own, and Refresh / Try
+    // again always refetch now). A good list is also kept on disk (same
+    // Prefs key and JSON shape BrowseFeedLoader uses, so the two caches
+    // are interchangeable): reopening the app shows the saved books at
+    // once, a list older than 30 minutes refreshes behind the books on
+    // screen (stale-while-revalidate), and a failed or empty refresh
+    // keeps the saved books with a plain note instead of blanking the
+    // section. Refresh never clears the books on screen either.
+    private var browseLatest = false
+    private data class BrowseEntry(val books: List<SourceBook>, val error: String?, val at: Long)
+    private val browseCache = HashMap<String, BrowseEntry>()
+    private val browseLoading = HashSet<String>()
+    private val browseGeneration = HashMap<String, Int>()
+    // Keys Refresh / Try again asked to refetch even though the cached
+    // entry is still fresh; cleared when the fetch starts.
+    private val browseForceFetch = HashSet<String>()
+    // Sources whose full grid is showing (See all); the rest show the
+    // first 6 books. Keyed by kind + feed + source, session only.
+    private val browseExpanded = HashSet<String>()
+
+    // Search state, kept so Back from a book page can redraw the results
+    // without searching again.
+    private class SearchSection(val source: SourceDef) {
+        var books: List<SourceBook> = emptyList()
+        var error: String? = null
+        var done = false
+    }
+    private var searchQuery = ""
+    private var searchSections: List<SearchSection> = emptyList()
+    // True only while the expanded search bar is up in the current section.
+    private var searchExpanded = false
+    private var searchReturnSection = Section.BROWSE
+    // The expanded bar is hidden while a book page opened from it is up;
+    // this remembers to bring it back when Back leaves that book page.
+    // Keeping it separate from searchExpanded is what stops the first
+    // system Back on the book page from collapsing an invisible bar.
+    // Invariant: only true while section == DETAIL.
+    private var searchSuspendedByDetail = false
+    // Where a book page that was opened from search results falls back to
+    // once those results are replaced by a newer search (see submitSearch).
+    private var detailReturnFallback = Section.BROWSE
 
     private val content = LinearLayout(ctx)
     private val scroll = ScrollView(ctx)
     private val searchInput = EditText(ctx)
-    private val headerTitle = TextView(ctx)
-    private val kindNovelTab = LinearLayout(ctx)
-    private val kindWebtoonTab = LinearLayout(ctx)
-    // Section tabs (Updates/Library/Browse/Extensions), rebuilt on refresh.
-    private val sectionTabRow = LinearLayout(ctx)
-    // Bottom nav: Extensions is this screen (selected), Workspace leaves it.
-    private var bottomExtPill: FrameLayout? = null
-    private var browseExpanded = HashSet<String>()
+    private val kindNovelBtn = TextView(ctx)
+    private val kindWebtoonBtn = TextView(ctx)
+    private val feedPopularBtn = TextView(ctx)
+    private val feedLatestBtn = TextView(ctx)
+    private lateinit var normalBar: View
+    private lateinit var expandedSearchBar: View
+    private val browseBar: View = makeBrowseBar()
+    private lateinit var clearSearchBtn: View
+    private var downloadStatusTv: TextView? = null
+
+    private class TabViews(val label: TextView, val badge: TextView, val underline: View)
+    private val sectionTabs = HashMap<Section, TabViews>()
 
     init {
+        kind = storedKind()
         isClickable = true
-        setBackgroundColor(cBg)
+        setBackgroundColor(UiTheme.bg)
         val root = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
-        root.addView(header(), LinearLayout.LayoutParams(mp, ctx.dpi(56)))
-        root.addView(kindTabs(), LinearLayout.LayoutParams(mp, wc))
-        root.addView(sectionTabs(), LinearLayout.LayoutParams(mp, ctx.dpi(48)))
-        root.addView(searchBar(), LinearLayout.LayoutParams(mp, wc))
-        root.addView(hairline(), LinearLayout.LayoutParams(mp, ctx.dpi(1)))
+        root.addView(appBar(), LinearLayout.LayoutParams(mp, ctx.dpi(52)))
+        root.addView(sectionTabBar(), LinearLayout.LayoutParams(mp, ctx.dpi(44)))
+        root.addView(browseBar, LinearLayout.LayoutParams(mp, ctx.dpi(44)))
         content.orientation = LinearLayout.VERTICAL
         scroll.isVerticalScrollBarEnabled = false
         scroll.overScrollMode = OVER_SCROLL_NEVER
         scroll.addView(content, ViewGroup.LayoutParams(mp, wc))
         root.addView(scroll, LinearLayout.LayoutParams(mp, 0, 1f))
-        root.addView(bottomBar(), LinearLayout.LayoutParams(mp, wc))
+        root.addView(bottomBar(), LinearLayout.LayoutParams(mp, ctx.dpi(52)))
         addView(root, FrameLayout.LayoutParams(mp, mp))
+        refreshKindTabs()
+        refreshFeedTabs()
+        refreshSectionTabs()
+        browseBar.visibility = View.VISIBLE
+    }
+
+    private fun storedKind(): SourceKind =
+        if (ctx.getSharedPreferences("extensions_ui", Context.MODE_PRIVATE)
+                .getString("kind", null) == SourceKind.WEBTOON.name
+        ) SourceKind.WEBTOON else SourceKind.NOVEL
+
+    private fun storeKind() {
+        ctx.getSharedPreferences("extensions_ui", Context.MODE_PRIVATE)
+            .edit().putString("kind", kind.name).apply()
     }
 
     // ---------------------------------------------------------------- chrome
 
-    private fun hairline(): View = View(ctx).apply { setBackgroundColor(cOutline) }
-
-    private fun header(): View {
-        headerTitle.apply {
-            text = "Browse"
-            textSize = 22f
-            typeface = medium
-            setTextColor(cText)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
+    /** App bar (52dp): Novel | Webtoon segmented, search icon, menu. */
+    private fun appBar(): View {
+        val track = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = Glass.solid(ctx, UiTheme.surface, 8, UiTheme.strokeSoft)
+            setPadding(ctx.dpi(2), ctx.dpi(2), ctx.dpi(2), ctx.dpi(2))
+            addView(kindNovelBtn, LinearLayout.LayoutParams(0, mp, 1f))
+            addView(kindWebtoonBtn, LinearLayout.LayoutParams(0, mp, 1f))
         }
-        val menu = ImageView(ctx).apply {
-            setImageDrawable(IconDrawable(Ic.DOTS, cMuted))
-            setPadding(ctx.dpi(12), ctx.dpi(12), ctx.dpi(12), ctx.dpi(12))
-            background = pressedBg(24)
-            contentDescription = "Menu"
-            isClickable = true
-            setOnClickListener { onMenu() }
+        // 168x32 visual switch inside a 44dp-tall touch area.
+        val segmented = FrameLayout(ctx).apply {
+            addView(track, FrameLayout.LayoutParams(ctx.dpi(168), ctx.dpi(32), Gravity.CENTER_VERTICAL))
         }
-        return LinearLayout(ctx).apply {
+        normalBar = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(ctx.dpi(16), 0, ctx.dpi(4), 0)
-            addView(headerTitle, LinearLayout.LayoutParams(0, wc, 1f))
-            addView(menu, LinearLayout.LayoutParams(ctx.dpi(48), ctx.dpi(48)))
+            setPadding(ctx.dpi(16), ctx.dpi(4), ctx.dpi(8), ctx.dpi(4))
+            addView(segmented, LinearLayout.LayoutParams(ctx.dpi(168), ctx.dpi(44)))
+            addView(View(ctx), LinearLayout.LayoutParams(0, 1, 1f))
+            addView(ctx.iconButton(Ic.SEARCH, "Search in extensions", 22, 44, UiTheme.iconIdle) {
+                expandSearch()
+            })
+            addView(ctx.iconButton(Ic.DOTS, "Menu", 22, 44, UiTheme.iconIdle) { onMenu() })
         }
-    }
-
-    /** One half of the Novel|Webtoon segmented control. */
-    private fun kindTab(tab: LinearLayout, label: String, selected: Boolean, onClick: () -> Unit) {
-        tab.removeAllViews()
-        tab.orientation = LinearLayout.VERTICAL
-        tab.gravity = Gravity.CENTER
-        tab.isClickable = true
-        tab.background = if (selected) Glass.solid(ctx, cIndicator, 20)
-            else pressedBg(20)
-        tab.addView(TextView(ctx).apply {
-            text = label
-            textSize = 14f
-            typeface = medium
-            gravity = Gravity.CENTER
-            setTextColor(if (selected) cAccent else cMuted)
-        }, LinearLayout.LayoutParams(mp, wc))
-        tab.setOnClickListener { onClick() }
-    }
-
-    private fun kindTabs(): View {
-        val seg = LinearLayout(ctx).apply {
-            orientation = LinearLayout.HORIZONTAL
-            background = Glass.solid(ctx, 0, 20, cOutline, 1)
-            setPadding(ctx.dpi(2), ctx.dpi(2), ctx.dpi(2), ctx.dpi(2))
-        }
-        seg.addView(kindNovelTab, LinearLayout.LayoutParams(0, mp, 1f))
-        seg.addView(kindWebtoonTab, LinearLayout.LayoutParams(0, mp, 1f))
-        refreshKindTabs()
+        expandedSearchBar = expandedSearchBar()
+        expandedSearchBar.visibility = View.GONE
         return FrameLayout(ctx).apply {
-            setPadding(ctx.dpi(12), ctx.dpi(4), ctx.dpi(12), ctx.dpi(8))
-            addView(seg, FrameLayout.LayoutParams(mp, ctx.dpi(40)))
+            addView(normalBar, FrameLayout.LayoutParams(mp, mp))
+            addView(expandedSearchBar, FrameLayout.LayoutParams(mp, mp))
         }
     }
 
-    /** Section tabs: text only, 48dp, selected gets a 3dp accent underline. */
-    private fun sectionTabs(): View {
-        sectionTabRow.orientation = LinearLayout.HORIZONTAL
-        refreshSectionTabs()
-        return sectionTabRow
-    }
-
-    private fun refreshSectionTabs() {
-        sectionTabRow.removeAllViews()
-        val selected = when (section) {
-            Section.DETAIL, Section.SEARCH -> returnSection
-            else -> section
-        }
-        val updateCount = SourceStore.library(ctx).count { it.newCount > 0 }
-        listOf(
-            Section.UPDATES to "Updates", Section.LIBRARY to "Library",
-            Section.BROWSE to "Browse", Section.EXTENSIONS to "Extensions"
-        ).forEach { (sec, text) ->
-            val on = sec == selected
-            val tab = LinearLayout(ctx).apply {
-                orientation = LinearLayout.VERTICAL
-                gravity = Gravity.CENTER
-                isClickable = true
-                background = pressedBg(0)
-                addView(TextView(ctx).apply {
-                    this.text = if (sec == Section.UPDATES && updateCount > 0)
-                        "$text  $updateCount" else text
-                    textSize = 14f
-                    typeface = medium
-                    gravity = Gravity.CENTER
-                    setTextColor(if (on) cText else cMuted)
-                }, LinearLayout.LayoutParams(mp, 0, 1f).also {
-                    it.topMargin = ctx.dpi(14)
-                })
-                addView(View(ctx).apply {
-                    setBackgroundColor(if (on) cAccent else 0)
-                }, LinearLayout.LayoutParams(mp, ctx.dpi(3)))
-                setOnClickListener { section = sec; render() }
-            }
-            sectionTabRow.addView(tab, LinearLayout.LayoutParams(0, mp, 1f))
+    private fun segmentButton(btn: TextView, label: String, selected: Boolean, textSizeSp: Float, onClick: () -> Unit) {
+        btn.apply {
+            text = label
+            textSize = textSizeSp
+            typeface = if (selected) medium else regular
+            gravity = Gravity.CENTER
+            setTextColor(if (selected) UiTheme.text else UiTheme.dim)
+            background = Glass.ripple(
+                ctx,
+                if (selected) Glass.solid(ctx, UiTheme.surfaceHigh, 6)
+                else Glass.solid(ctx, 0, 6),
+                6
+            )
+            isClickable = true
+            setOnClickListener { onClick() }
         }
     }
 
     private fun refreshKindTabs() {
-        kindTab(kindNovelTab, "Novel", kind == SourceKind.NOVEL) {
-            kind = SourceKind.NOVEL
-            if (section == Section.DETAIL || section == Section.SEARCH) section = Section.BROWSE
-            refreshKindTabs(); render()
-        }
-        kindTab(kindWebtoonTab, "Webtoon", kind == SourceKind.WEBTOON) {
-            kind = SourceKind.WEBTOON
-            if (section == Section.DETAIL || section == Section.SEARCH) section = Section.BROWSE
-            refreshKindTabs(); render()
-        }
+        segmentButton(kindNovelBtn, "Novel", kind == SourceKind.NOVEL, 14f) { setKind(SourceKind.NOVEL) }
+        segmentButton(kindWebtoonBtn, "Webtoon", kind == SourceKind.WEBTOON, 14f) { setKind(SourceKind.WEBTOON) }
     }
 
-    private fun searchBar(): View {
-        val icon = ImageView(ctx).apply {
-            setImageDrawable(IconDrawable(Ic.SEARCH, cMuted))
+    private fun setKind(newKind: SourceKind) {
+        if (kind == newKind && section != Section.DETAIL && section != Section.SEARCH) return
+        kind = newKind
+        storeKind()
+        if (section == Section.DETAIL || section == Section.SEARCH) {
+            collapseSearch()
+            searchSuspendedByDetail = false
+            section = Section.LIBRARY
         }
-        val clear = ImageView(ctx).apply {
-            setImageDrawable(IconDrawable(Ic.CLOSE, cMuted))
-            setPadding(ctx.dpi(8), ctx.dpi(8), ctx.dpi(8), ctx.dpi(8))
-            background = pressedBg(18)
-            contentDescription = "Clear search"
-            isClickable = true
-            visibility = View.GONE
-            setOnClickListener { searchInput.setText("") }
-        }
+        refreshKindTabs()
+        render()
+    }
+
+    /** Expanded search (52dp): back, field with clear, submit icon. */
+    private fun expandedSearchBar(): View {
         searchInput.apply {
             hint = "Search in extensions"
-            setHintTextColor(cMuted)
-            setTextColor(cText)
+            setHintTextColor(UiTheme.faint)
+            setTextColor(UiTheme.text)
             textSize = 15f
-            typeface = regular
             background = null
             setSingleLine(true)
             inputType = InputType.TYPE_CLASS_TEXT
@@ -313,93 +295,255 @@ class ExtensionsView(private val ctx: Context) : FrameLayout(ctx) {
                 if (actionId == EditorInfo.IME_ACTION_SEARCH) { submitSearch(); true } else false
             }
             addTextChangedListener(object : TextWatcher {
-                override fun beforeTextChanged(c: CharSequence?, a: Int, b: Int, d: Int) {}
-                override fun onTextChanged(c: CharSequence?, a: Int, b: Int, d: Int) {
-                    clear.visibility = if (c.isNullOrEmpty()) View.GONE else View.VISIBLE
+                override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun afterTextChanged(s: Editable?) {
+                    clearSearchBtn.visibility = if (s.isNullOrEmpty()) View.GONE else View.VISIBLE
                 }
-                override fun afterTextChanged(c: Editable?) {}
             })
         }
-        val bar = LinearLayout(ctx).apply {
+        clearSearchBtn = ctx.iconButton(Ic.CLOSE, "Clear search", 18, 36, UiTheme.dim) {
+            searchInput.setText("")
+            searchInput.requestFocus()
+        }
+        clearSearchBtn.visibility = View.GONE
+        val field = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(ctx.dpi(16), 0, ctx.dpi(8), 0)
-            background = Glass.solid(ctx, cContainer, 24)
-            addView(icon, LinearLayout.LayoutParams(ctx.dpi(20), ctx.dpi(20)).also { it.marginEnd = ctx.dpi(10) })
-            addView(searchInput, LinearLayout.LayoutParams(0, wc, 1f))
-            addView(clear, LinearLayout.LayoutParams(ctx.dpi(36), ctx.dpi(36)))
+            background = Glass.solid(ctx, UiTheme.surface, 8, UiTheme.strokeSoft)
+            setPadding(ctx.dpi(12), 0, ctx.dpi(2), 0)
+            addView(searchInput, LinearLayout.LayoutParams(0, mp, 1f))
+            addView(clearSearchBtn, LinearLayout.LayoutParams(ctx.dpi(36), ctx.dpi(36)))
+        }
+        return LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(ctx.dpi(8), ctx.dpi(4), ctx.dpi(8), ctx.dpi(4))
+            addView(ctx.iconButton(Ic.BACK, "Back", 22, 44, UiTheme.iconIdle) { backFromSearch() })
+            addView(field, LinearLayout.LayoutParams(0, ctx.dpi(40), 1f).also {
+                it.marginStart = ctx.dpi(4); it.marginEnd = ctx.dpi(4)
+            })
+            addView(ctx.iconButton(Ic.SEARCH, "Search", 22, 44, UiTheme.accent) { submitSearch() })
+        }
+    }
+
+    private fun expandSearch() {
+        if (section == Section.DETAIL && searchReturnSection != Section.DETAIL) {
+            // Remember where the search underneath this book page started,
+            // before searchReturnSection is pointed at the book page.
+            // (Re-expanding after a collapse keeps the first value.)
+            detailReturnFallback = searchReturnSection
+        }
+        if (section != Section.SEARCH) searchReturnSection = section
+        searchExpanded = true
+        normalBar.visibility = View.GONE
+        expandedSearchBar.visibility = View.VISIBLE
+        searchInput.requestFocus()
+        searchInput.setSelection(searchInput.text.length)
+        val imm = ctx.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.showSoftInput(searchInput, InputMethodManager.SHOW_IMPLICIT)
+    }
+
+    private fun collapseSearch() {
+        searchExpanded = false
+        hideKeyboard()
+        showExpandedBar(false)
+    }
+
+    private fun showExpandedBar(show: Boolean) {
+        normalBar.visibility = if (show) View.GONE else View.VISIBLE
+        expandedSearchBar.visibility = if (show) View.VISIBLE else View.GONE
+    }
+
+    /** A plain section to fall back to; never SEARCH or DETAIL themselves. */
+    private fun fallbackSection(section: Section): Section =
+        if (section == Section.SEARCH || section == Section.DETAIL) Section.BROWSE else section
+
+    /** Back arrow in the expanded search bar: return to where search started. */
+    private fun backFromSearch() {
+        if (section == Section.SEARCH) {
+            collapseSearch()
+            section = searchReturnSection
+            render()
+        } else {
+            collapseSearch()
+        }
+    }
+
+    /** Section tabs (44dp): Browse | Updates | Library | Extensions, underline only. */
+    private fun sectionTabBar(): View {
+        val row = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
+        listOf(
+            Section.BROWSE to "Browse",
+            Section.UPDATES to "Updates",
+            Section.LIBRARY to "Library",
+            Section.EXTENSIONS to "Extensions"
+        ).forEach { (sec, label) ->
+            val labelTv = TextView(ctx).apply {
+                text = label
+                textSize = 14f
+                gravity = Gravity.CENTER
+                includeFontPadding = false
+            }
+            val badge = TextView(ctx).apply {
+                textSize = 10f
+                typeface = bold
+                setTextColor(UiTheme.onAccent)
+                gravity = Gravity.CENTER
+                includeFontPadding = false
+                setPadding(ctx.dpi(5), 0, ctx.dpi(5), 0)
+                minWidth = ctx.dpi(16)
+                background = Glass.accent(ctx, 4)
+                visibility = View.GONE
+            }
+            val group = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+                addView(labelTv, LinearLayout.LayoutParams(wc, wc))
+                addView(badge, LinearLayout.LayoutParams(wc, ctx.dpi(16)).also { it.marginStart = ctx.dpi(4) })
+            }
+            val underline = View(ctx).apply {
+                setBackgroundColor(UiTheme.accent)
+                visibility = View.GONE
+            }
+            val cell = FrameLayout(ctx).apply {
+                isClickable = true
+                background = Glass.ripple(ctx, null, 8)
+                contentDescription = label
+                addView(group, FrameLayout.LayoutParams(wc, wc, Gravity.CENTER))
+                addView(underline, FrameLayout.LayoutParams(ctx.dpi(40), ctx.dpi(2), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
+                setOnClickListener {
+                    if (searchExpanded) collapseSearch()
+                    searchSuspendedByDetail = false
+                    section = sec
+                    render()
+                }
+            }
+            sectionTabs[sec] = TabViews(labelTv, badge, underline)
+            row.addView(cell, LinearLayout.LayoutParams(0, mp, 1f))
         }
         return FrameLayout(ctx).apply {
-            setPadding(ctx.dpi(16), ctx.dpi(8), ctx.dpi(16), ctx.dpi(12))
-            addView(bar, FrameLayout.LayoutParams(mp, ctx.dpi(48)))
+            addView(row, FrameLayout.LayoutParams(mp, mp))
+            addView(hairline(), FrameLayout.LayoutParams(mp, ctx.dpi(1), Gravity.BOTTOM))
         }
     }
 
-    /**
-     * Bottom navigation, 64dp: Extensions (compass, this screen, selected
-     * behind a 64x32dp rounded indicator) | Workspace (browser, leaves
-     * this screen, never selected). 24dp icon + 12sp label.
-     */
-    private fun bottomBar(): View {
-        val bar = LinearLayout(ctx).apply {
+    private fun refreshSectionTabs() {
+        val updateCount = SourceStore.library(ctx).count { it.newCount > 0 }
+        sectionTabs.forEach { (sec, tab) ->
+            val selected = section == sec
+            tab.label.apply {
+                typeface = if (selected) medium else regular
+                setTextColor(if (selected) UiTheme.text else UiTheme.dim)
+            }
+            if (sec == Section.UPDATES && updateCount > 0) {
+                tab.badge.text = if (updateCount > 99) "99+" else updateCount.toString()
+                tab.badge.visibility = View.VISIBLE
+            } else {
+                tab.badge.visibility = View.GONE
+            }
+            if (selected) {
+                val labelW = tab.label.paint.measureText(tab.label.text.toString())
+                val badgeW = if (tab.badge.visibility == View.VISIBLE)
+                    ctx.dpi(4) + maxOf(ctx.dpi(16), (tab.badge.paint.measureText(tab.badge.text.toString()) + ctx.dpi(10)).toInt())
+                else 0
+                tab.underline.layoutParams = FrameLayout.LayoutParams(
+                    (labelW + badgeW).toInt() + ctx.dpi(8), ctx.dpi(2),
+                    Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                )
+                tab.underline.visibility = View.VISIBLE
+            } else {
+                tab.underline.visibility = View.GONE
+            }
+        }
+    }
+
+    /** Browse toolbar (44dp, Browse only): Popular | Latest + Refresh. */
+    private fun makeBrowseBar(): View {
+        val track = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
-            setBackgroundColor(cSheet)
+            background = Glass.solid(ctx, UiTheme.surface, 8, UiTheme.strokeSoft)
+            setPadding(ctx.dpi(2), ctx.dpi(2), ctx.dpi(2), ctx.dpi(2))
+            addView(feedPopularBtn, LinearLayout.LayoutParams(0, mp, 1f))
+            addView(feedLatestBtn, LinearLayout.LayoutParams(0, mp, 1f))
         }
-        val ext = bottomItem("Extensions", Ic.GLOBE, selected = true) { render() }
-        bottomExtPill = ext.second
-        bar.addView(ext.first, LinearLayout.LayoutParams(0, mp, 1f))
-        val work = bottomItem("Workspace", Ic.HOME, selected = false) {
-            hideKeyboard(); onWorkspace()
+        val segmented = FrameLayout(ctx).apply {
+            addView(track, FrameLayout.LayoutParams(ctx.dpi(148), ctx.dpi(30), Gravity.CENTER_VERTICAL))
         }
-        bar.addView(work.first, LinearLayout.LayoutParams(0, mp, 1f))
-        return LinearLayout(ctx).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(hairline(), LinearLayout.LayoutParams(mp, ctx.dpi(1)))
-            addView(bar, LinearLayout.LayoutParams(mp, ctx.dpi(64)))
-        }
-    }
-
-    private fun bottomItem(
-        label: String, ic: Ic, selected: Boolean, onClick: () -> Unit
-    ): Pair<View, FrameLayout> {
-        val icon = ImageView(ctx).apply {
-            setImageDrawable(IconDrawable(ic, if (selected) cAccent else cMuted))
-        }
-        val pill = FrameLayout(ctx).apply {
-            if (selected) background = Glass.solid(ctx, cIndicator, 16)
-            addView(icon, FrameLayout.LayoutParams(ctx.dpi(24), ctx.dpi(24), Gravity.CENTER))
-        }
-        val item = LinearLayout(ctx).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
+        val refresh = TextView(ctx).apply {
+            text = "Refresh"
+            textSize = 14f
+            typeface = bold
+            setTextColor(UiTheme.accent)
+            gravity = Gravity.CENTER
+            setPadding(ctx.dpi(12), 0, ctx.dpi(12), 0)
+            background = Glass.ripple(ctx, null, 8)
             isClickable = true
-            background = pressedBg(0)
-            setPadding(0, ctx.dpi(8), 0, ctx.dpi(6))
-            addView(pill, LinearLayout.LayoutParams(ctx.dpi(64), ctx.dpi(32)))
-            addView(TextView(ctx).apply {
-                text = label
-                textSize = 12f
-                typeface = medium
-                gravity = Gravity.CENTER
-                setTextColor(if (selected) cText else cMuted)
-                setPadding(0, ctx.dpi(2), 0, 0)
-            }, LinearLayout.LayoutParams(wc, wc))
-            setOnClickListener { onClick() }
+            setOnClickListener { refreshBrowse() }
         }
-        return item to pill
+        val row = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(ctx.dpi(16), 0, ctx.dpi(4), 0)
+            addView(segmented, LinearLayout.LayoutParams(ctx.dpi(148), ctx.dpi(44)))
+            addView(View(ctx), LinearLayout.LayoutParams(0, 1, 1f))
+            addView(refresh, LinearLayout.LayoutParams(wc, ctx.dpi(44)))
+        }
+        return FrameLayout(ctx).apply {
+            addView(row, FrameLayout.LayoutParams(mp, mp))
+            addView(hairline(), FrameLayout.LayoutParams(mp, ctx.dpi(1), Gravity.BOTTOM))
+        }
     }
 
-    /** Refresh the top-bar title and the section-tab selection. */
-    private fun refreshChrome() {
-        headerTitle.text = when (section) {
-            Section.BROWSE -> "Browse"
-            Section.UPDATES -> "Updates"
-            Section.LIBRARY -> "Library"
-            Section.EXTENSIONS -> "Extensions"
-            Section.SEARCH -> "Search"
-            Section.DETAIL -> detailBook?.title ?: "Library"
+    private fun refreshFeedTabs() {
+        segmentButton(feedPopularBtn, "Popular", !browseLatest, 13f) { setFeed(false) }
+        segmentButton(feedLatestBtn, "Latest", browseLatest, 13f) { setFeed(true) }
+    }
+
+    private fun setFeed(latest: Boolean) {
+        if (browseLatest == latest) return
+        browseLatest = latest
+        refreshFeedTabs()
+        render()
+    }
+
+    /** The only bottom bar on this screen: Extensions | Workspace (52dp, icon + label). */
+    private fun bottomBar(): View {
+        fun item(ic: Ic, label: String, selected: Boolean, onClick: () -> Unit): View {
+            val color = if (selected) UiTheme.accent else UiTheme.dim
+            return LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setPadding(0, ctx.dpi(6), 0, ctx.dpi(8))
+                isClickable = true
+                background = Glass.ripple(ctx, null, 8)
+                contentDescription = label
+                addView(ImageView(ctx).apply {
+                    setImageDrawable(IconDrawable(ic, color))
+                }, LinearLayout.LayoutParams(ctx.dpi(22), ctx.dpi(22)))
+                addView(TextView(ctx).apply {
+                    text = label
+                    textSize = 11f
+                    typeface = medium
+                    setTextColor(color)
+                    gravity = Gravity.CENTER
+                    includeFontPadding = false
+                }, LinearLayout.LayoutParams(wc, ctx.dpi(14)).also { it.topMargin = ctx.dpi(2) })
+                setOnClickListener { onClick() }
+            }
         }
-        refreshSectionTabs()
+        val row = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            // Already on Extensions: tapping it does nothing, as before.
+            addView(item(Ic.GLOBE, "Extensions", true) {}, LinearLayout.LayoutParams(0, mp, 1f))
+            addView(item(Ic.CHAT, "Workspace", false) { hideKeyboard(); onWorkspace() },
+                LinearLayout.LayoutParams(0, mp, 1f))
+        }
+        return FrameLayout(ctx).apply {
+            setBackgroundColor(UiTheme.bg)
+            addView(row, FrameLayout.LayoutParams(mp, mp))
+            addView(hairline(), FrameLayout.LayoutParams(mp, ctx.dpi(1), Gravity.TOP))
+        }
     }
 
     fun hideKeyboard() {
@@ -412,256 +556,344 @@ class ExtensionsView(private val ctx: Context) : FrameLayout(ctx) {
 
     private fun toast(m: String) = Toast.makeText(ctx, m, Toast.LENGTH_SHORT).show()
 
-    /** Section heading: sentence case, quiet, on the 16dp page margin. */
-    private fun label(t: String): TextView = TextView(ctx).apply {
+    private fun hairline(): View = View(ctx).apply { setBackgroundColor(UiTheme.strokeSoft) }
+
+    private fun divider(insetDp: Int): View = hairline().also {
+        it.layoutParams = LinearLayout.LayoutParams(mp, ctx.dpi(1)).also { lp -> lp.marginStart = ctx.dpi(insetDp) }
+    }
+
+    private fun heading(t: String): TextView = TextView(ctx).apply {
+        text = t
+        textSize = 15f
+        typeface = medium
+        setTextColor(UiTheme.text)
+        setPadding(ctx.dpi(16), ctx.dpi(16), ctx.dpi(16), ctx.dpi(8))
+    }
+
+    private fun bodyText(t: String): TextView = TextView(ctx).apply {
         text = t
         textSize = 13f
         setTextColor(UiTheme.dim)
-        typeface = bold
-        setPadding(ctx.dpi(16), ctx.dpi(20), ctx.dpi(16), ctx.dpi(8))
+        setPadding(ctx.dpi(16), ctx.dpi(4), ctx.dpi(16), ctx.dpi(12))
+        setLineSpacing(ctx.dpf(3), 1f)
     }
 
-    private fun emptyText(t: String): TextView = TextView(ctx).apply {
-        text = t
-        textSize = 14f
-        setTextColor(UiTheme.dim)
-        setPadding(ctx.dpi(16), ctx.dpi(12), ctx.dpi(16), ctx.dpi(12))
-        setLineSpacing(0f, 1.4f)
-    }
-
-    /**
-     * Centred empty state (icon, one line, one quiet explanation) so an empty
-     * section reads as an invitation instead of blank black space.
-     */
-    internal fun emptyState(ic: Ic, title: String, body: String): View =
-        LinearLayout(ctx).apply {
+    /** Left-aligned empty / error block: title, body, one action. No icon circle. */
+    private fun emptyState(
+        title: String, body: String,
+        actionLabel: String? = null, topPadDp: Int = 32,
+        onAction: (() -> Unit)? = null
+    ): View {
+        val col = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(ctx.dpi(32), ctx.dpi(56), ctx.dpi(32), ctx.dpi(56))
-            addView(ImageView(ctx).apply {
-                setImageDrawable(IconDrawable(ic, UiTheme.faint))
-            }, LinearLayout.LayoutParams(ctx.dpi(44), ctx.dpi(44)))
+            setPadding(ctx.dpi(16), ctx.dpi(topPadDp), ctx.dpi(16), ctx.dpi(16))
             addView(TextView(ctx).apply {
                 text = title
-                textSize = 16f
+                textSize = 15f
                 typeface = medium
                 setTextColor(UiTheme.text)
-                gravity = Gravity.CENTER
-                setPadding(0, ctx.dpi(14), 0, 0)
             })
             addView(TextView(ctx).apply {
                 text = body
                 textSize = 13f
                 setTextColor(UiTheme.dim)
-                gravity = Gravity.CENTER
-                setLineSpacing(0f, 1.4f)
-                setPadding(0, ctx.dpi(6), 0, 0)
+                setLineSpacing(ctx.dpf(3), 1f)
+                setPadding(0, ctx.dpi(8), 0, 0)
             })
+            if (actionLabel != null && onAction != null) {
+                addView(TextView(ctx).apply {
+                    text = actionLabel
+                    textSize = 14f
+                    typeface = bold
+                    setTextColor(UiTheme.accent)
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, 0, ctx.dpi(12), 0)
+                    background = Glass.ripple(ctx, null, 8)
+                    isClickable = true
+                    setOnClickListener { onAction() }
+                }, LinearLayout.LayoutParams(wc, ctx.dpi(44)).also { it.topMargin = ctx.dpi(8) })
+            }
+        }
+        return col
+    }
+
+    /** Source heading row: name on the left, plain status on the right. */
+    private fun sourceHeading(name: String, status: String): View =
+        LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = ctx.dpi(36)
+            setPadding(ctx.dpi(16), ctx.dpi(16), ctx.dpi(16), ctx.dpi(8))
+            addView(TextView(ctx).apply {
+                text = name
+                textSize = 14f
+                typeface = medium
+                setTextColor(UiTheme.text)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }, LinearLayout.LayoutParams(0, wc, 1f))
+            addView(TextView(ctx).apply {
+                text = status
+                textSize = 12f
+                setTextColor(UiTheme.faint)
+                maxLines = 1
+            }, LinearLayout.LayoutParams(wc, wc).also { it.marginStart = ctx.dpi(12) })
         }
 
-    /** Cover with rounded, clipped corners. The caller sets its size. */
-    internal fun coverView(book: SourceBook): View {
+    private fun badgeView(text: String): TextView = TextView(ctx).apply {
+        this.text = text
+        textSize = 11f
+        typeface = bold
+        setTextColor(UiTheme.onAccent)
+        gravity = Gravity.CENTER
+        includeFontPadding = false
+        setPadding(ctx.dpi(5), 0, ctx.dpi(5), 0)
+        background = Glass.accent(ctx, 4)
+    }
+
+    /** Outline button, 44dp, radius 8. No blue fill. */
+    private fun outlineButton(label: String, enabled: Boolean = true, onClick: () -> Unit): TextView =
+        TextView(ctx).apply {
+            text = label
+            textSize = 14f
+            typeface = bold
+            gravity = Gravity.CENTER
+            setTextColor(if (enabled) UiTheme.text else UiTheme.dim)
+            background = Glass.ripple(ctx, Glass.solid(ctx, UiTheme.surface, 8, UiTheme.strokeSoft), 8)
+            isClickable = enabled
+            setOnClickListener { onClick() }
+        }
+
+    /** Accent text button (See all / Try again): 14sp bold, 44dp touch, no fill. */
+    private fun textButton(label: String, onClick: () -> Unit): TextView =
+        TextView(ctx).apply {
+            text = label
+            textSize = 14f
+            typeface = bold
+            setTextColor(UiTheme.accent)
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, ctx.dpi(12), 0)
+            background = Glass.ripple(ctx, null, 8)
+            isClickable = true
+            setOnClickListener { onClick() }
+        }
+
+    /** ON/OFF toggle: 54x32 visual inside a 44dp touch area. */
+    private fun toggleView(on: Boolean, onClick: () -> Unit): View {
+        val label = TextView(ctx).apply {
+            text = if (on) "ON" else "OFF"
+            textSize = 12f
+            typeface = bold
+            gravity = Gravity.CENTER
+            setTextColor(if (on) UiTheme.accent else UiTheme.dim)
+            background = if (on) Glass.solid(ctx, accentTint, 8)
+            else Glass.solid(ctx, UiTheme.surface, 8, UiTheme.strokeSoft)
+        }
+        return FrameLayout(ctx).apply {
+            isClickable = true
+            contentDescription = if (on) "On" else "Off"
+            addView(label, FrameLayout.LayoutParams(ctx.dpi(54), ctx.dpi(32), Gravity.CENTER))
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun coverView(book: SourceBook, wDp: Int, hDp: Int, radiusDp: Int = 6, badge: String = ""): View {
         val frame = FrameLayout(ctx)
         frame.background = GradientDrawable().apply {
             setColor(UiTheme.surfaceHigh)
-            cornerRadius = ctx.dpf(8)
+            cornerRadius = ctx.dpf(radiusDp)
         }
+        // Clip the cover image to the rounded frame.
         frame.clipToOutline = true
-        frame.outlineProvider = object : ViewOutlineProvider() {
-            override fun getOutline(view: View, outline: Outline) {
-                outline.setRoundRect(0, 0, view.width, view.height, ctx.dpf(8))
-            }
+        frame.outlineProvider = ViewOutlineProvider.BACKGROUND
+        val placeholder = ImageView(ctx).apply {
+            setImageDrawable(IconDrawable(Ic.BOOK, UiTheme.dim))
         }
-        val letter = TextView(ctx).apply {
-            text = book.title.trim().take(1).uppercase().ifBlank { "?" }
-            textSize = 20f
-            typeface = bold
-            setTextColor(UiTheme.accent)
-            gravity = Gravity.CENTER
-        }
+        val iconDp = minOf(24, wDp / 2)
+        frame.addView(placeholder, FrameLayout.LayoutParams(ctx.dpi(iconDp), ctx.dpi(iconDp), Gravity.CENTER))
         val img = ImageView(ctx).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
             visibility = View.GONE
         }
-        frame.addView(letter, FrameLayout.LayoutParams(mp, mp))
         frame.addView(img, FrameLayout.LayoutParams(mp, mp))
+        if (badge.isNotBlank()) {
+            frame.addView(badgeView(badge), FrameLayout.LayoutParams(wc, ctx.dpi(18), Gravity.TOP or Gravity.END).also {
+                it.topMargin = ctx.dpi(4); it.marginEnd = ctx.dpi(4)
+            })
+        }
         if (book.cover.isNotBlank()) {
             CoverLoader.load(book.cover) { bmp ->
                 if (bmp != null) {
                     img.setImageBitmap(bmp)
                     img.visibility = View.VISIBLE
-                    letter.visibility = View.GONE
+                    placeholder.visibility = View.GONE
                 }
             }
         }
+        frame.layoutParams = LinearLayout.LayoutParams(ctx.dpi(wDp), ctx.dpi(hDp))
         return frame
     }
 
-    private fun bookRow(book: SourceBook, sub: String, badge: String = ""): View {
-        val title = TextView(ctx).apply {
-            text = book.title
-            textSize = 15f
-            typeface = medium
-            setTextColor(UiTheme.text)
-            maxLines = 2
-            ellipsize = TextUtils.TruncateAt.END
-        }
-        val subTv = TextView(ctx).apply {
-            text = sub
-            textSize = 12f
-            setTextColor(cMuted)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            setPadding(0, ctx.dpi(3), 0, 0)
-        }
-        val texts = LinearLayout(ctx).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(title)
-            addView(subTv)
-        }
-        val row = LinearLayout(ctx).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(ctx.dpi(16), ctx.dpi(8), ctx.dpi(16), ctx.dpi(8))
-            isClickable = true
-            background = pressedBg(8)
-            addView(coverView(book),
-                LinearLayout.LayoutParams(ctx.dpi(46), ctx.dpi(64)).also { it.marginEnd = ctx.dpi(12) })
-            addView(texts, LinearLayout.LayoutParams(0, wc, 1f))
-            if (badge.isNotBlank()) {
-                addView(TextView(ctx).apply {
-                    text = badge
-                    textSize = 12f
-                    typeface = bold
-                    setTextColor(UiTheme.accent)
-                    gravity = Gravity.CENTER
-                    setPadding(ctx.dpi(8), ctx.dpi(3), ctx.dpi(8), ctx.dpi(3))
-                    background = Glass.solid(ctx, 0x2E8AB4F8, 10)
-                }, LinearLayout.LayoutParams(wc, wc).also { it.marginStart = ctx.dpi(8) })
-            }
-            setOnClickListener { openDetail(book) }
-        }
-        return row
+    private fun widthDp(): Float {
+        val density = ctx.resources.displayMetrics.density
+        return if (width > 0) width / density
+        else ctx.resources.displayMetrics.widthPixels / density
     }
 
-    /**
-     * Cover grid, three across, Mihon-library style: 2:3 cover, title under
-     * it (two lines), one quiet sub-line, optional small badge on the cover.
-     *
-     * This is the shared book-feed structure: Library, Updates and search
-     * results render through it, and a Browse feed can drop its books in the
-     * same way -- pass (book, sub-line, badge) triples and a click handler.
-     */
-    internal fun bookGrid(
-        items: List<Triple<SourceBook, String, String>>,
-        onClick: (SourceBook) -> Unit = { openDetail(it) }
+    /** Cover grid columns: 3 to 6, from the screen width. */
+    private fun gridCols(): Int =
+        floor((widthDp() - 32f + 8f) / 104f).toInt().coerceIn(3, 6)
+
+    private fun gridCellWidthDp(cols: Int): Int =
+        ((widthDp() - 32f - (cols - 1) * 8f) / cols).toInt().coerceAtLeast(1)
+
+    /** Cover grid (Browse / Library / Search): 2:3 covers, 16dp margin, 8dp gutter. */
+    private fun bookGrid(
+        books: List<SourceBook>,
+        sub: (SourceBook) -> String,
+        badge: (SourceBook) -> String = { "" }
     ): View {
-        val grid = LinearLayout(ctx).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(ctx.dpi(16), ctx.dpi(4), ctx.dpi(16), ctx.dpi(8))
-        }
-        // Cover height from the real column width, so covers stay 2:3.
-        val colW = (ctx.resources.displayMetrics.widthPixels - ctx.dpi(24) - ctx.dpi(16)) / 3
-        val coverH = colW * 3 / 2
-        items.chunked(3).forEach { rowItems ->
-            val row = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
-            rowItems.forEachIndexed { i, (book, sub, badge) ->
-                row.addView(coverCard(book, sub, badge, coverH) { onClick(book) },
-                    LinearLayout.LayoutParams(0, wc, 1f).also {
-                        if (i < 2) it.marginEnd = ctx.dpi(8)
-                    })
+        val cols = gridCols()
+        val cellW = gridCellWidthDp(cols)
+        val coverH = cellW * 3 / 2
+        val grid = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
+        books.chunked(cols).forEachIndexed { rowIndex, rowBooks ->
+            val row = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(ctx.dpi(16), 0, ctx.dpi(16), 0)
             }
-            repeat(3 - rowItems.size) { i ->
-                row.addView(View(ctx), LinearLayout.LayoutParams(0, 1, 1f).also {
-                    if (rowItems.size + i < 2) it.marginEnd = ctx.dpi(8)
+            rowBooks.forEachIndexed { i, book ->
+                val cell = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.VERTICAL
+                    isClickable = true
+                    contentDescription = book.title
+                    addView(coverView(book, cellW, coverH, 6, badge(book)).also {
+                        (it as FrameLayout).foreground = Glass.ripple(ctx, null, 6)
+                    })
+                    addView(TextView(ctx).apply {
+                        text = book.title
+                        textSize = 13f
+                        typeface = medium
+                        setTextColor(UiTheme.text)
+                        maxLines = 2
+                        ellipsize = TextUtils.TruncateAt.END
+                        includeFontPadding = false
+                        setLineSpacing(ctx.dpf(1), 1f)
+                    }, LinearLayout.LayoutParams(mp, ctx.dpi(32)).also { it.topMargin = ctx.dpi(6) })
+                    addView(TextView(ctx).apply {
+                        text = sub(book)
+                        textSize = 11f
+                        setTextColor(UiTheme.faint)
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                        includeFontPadding = false
+                    }, LinearLayout.LayoutParams(mp, ctx.dpi(14)).also { it.topMargin = ctx.dpi(2) })
+                    setOnClickListener { openDetail(book) }
+                }
+                row.addView(cell, LinearLayout.LayoutParams(ctx.dpi(cellW), wc).also {
+                    if (i < cols - 1) it.marginEnd = ctx.dpi(8)
                 })
             }
-            grid.addView(row, LinearLayout.LayoutParams(mp, wc).also { it.bottomMargin = ctx.dpi(12) })
+            grid.addView(row, LinearLayout.LayoutParams(mp, wc).also {
+                it.bottomMargin = ctx.dpi(if (rowIndex == (books.size - 1) / cols) 4 else 16)
+            })
         }
         return grid
     }
 
-    private fun coverCard(
-        book: SourceBook,
-        sub: String,
-        badge: String,
-        coverHeightPx: Int,
-        onClick: () -> Unit
-    ): View {
-        val coverBox = FrameLayout(ctx)
-        coverBox.addView(coverView(book), FrameLayout.LayoutParams(mp, coverHeightPx))
-        if (badge.isNotBlank()) {
-            coverBox.addView(TextView(ctx).apply {
-                text = badge
-                textSize = 11f
-                typeface = bold
-                setTextColor(UiTheme.onAccent)
-                gravity = Gravity.CENTER
-                setPadding(ctx.dpi(6), ctx.dpi(2), ctx.dpi(6), ctx.dpi(2))
-                background = Glass.accent(ctx, 8)
-            }, FrameLayout.LayoutParams(wc, wc, Gravity.TOP or Gravity.END).also {
-                it.setMargins(0, ctx.dpi(6), ctx.dpi(6), 0)
+    /** Static loading placeholder: one row of plain cells. No spinner. */
+    private fun placeholderGridRow(): View {
+        val cols = gridCols()
+        val cellW = gridCellWidthDp(cols)
+        val coverH = cellW * 3 / 2
+        val row = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(ctx.dpi(16), 0, ctx.dpi(16), 0)
+        }
+        repeat(cols) { i ->
+            val cell = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(View(ctx).apply {
+                    background = Glass.solid(ctx, UiTheme.surfaceHigh, 6)
+                }, LinearLayout.LayoutParams(ctx.dpi(cellW), ctx.dpi(coverH)))
+                addView(View(ctx).apply {
+                    background = Glass.solid(ctx, UiTheme.surfaceHigh, 4)
+                }, LinearLayout.LayoutParams(mp, ctx.dpi(12)).also { it.topMargin = ctx.dpi(6) })
+                addView(View(ctx).apply {
+                    background = Glass.solid(ctx, UiTheme.surfaceHigh, 4)
+                }, LinearLayout.LayoutParams((ctx.dpi(cellW) * 2) / 3, ctx.dpi(12)).also { it.topMargin = ctx.dpi(4) })
+            }
+            row.addView(cell, LinearLayout.LayoutParams(ctx.dpi(cellW), wc).also {
+                if (i < cols - 1) it.marginEnd = ctx.dpi(8)
             })
         }
-        return LinearLayout(ctx).apply {
+        return row
+    }
+
+    /** List row (Updates / Continue): 44x66 cover, title, sub, badge, hairline. */
+    private fun bookRow(book: SourceBook, sub: String, badge: String = ""): View {
+        val texts = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
-            isClickable = true
-            background = pressedBg(8)
-            addView(coverBox, LinearLayout.LayoutParams(mp, wc))
             addView(TextView(ctx).apply {
                 text = book.title
-                textSize = 13f
+                textSize = 15f
                 typeface = medium
                 setTextColor(UiTheme.text)
                 maxLines = 2
-                minLines = 2
                 ellipsize = TextUtils.TruncateAt.END
-                setLineSpacing(0f, 1.25f)
-                setPadding(0, ctx.dpi(6), 0, 0)
             })
-            if (sub.isNotBlank()) {
-                addView(TextView(ctx).apply {
-                    text = sub
-                    textSize = 11f
-                    setTextColor(cMuted)
-                    maxLines = 1
-                    ellipsize = TextUtils.TruncateAt.END
-                    setPadding(0, ctx.dpi(2), 0, 0)
-                })
-            }
-            setOnClickListener { onClick() }
+            addView(TextView(ctx).apply {
+                text = sub
+                textSize = 12f
+                setTextColor(UiTheme.faint)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(0, ctx.dpi(3), 0, 0)
+            })
         }
-    }
-
-    /** 52x32dp switch: track + thumb, instant state change, no animation. */
-    private fun switchView(on: Boolean, onToggle: () -> Unit): View {
-        val thumb = View(ctx).apply {
-            background = Glass.solid(ctx, if (on) cAccent else cMuted, 12)
-        }
-        return FrameLayout(ctx).apply {
-            background = Glass.solid(ctx, if (on) cIndicator else cContainer, 16,
-                if (on) 0 else cOutline, 1)
+        val row = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = ctx.dpi(82)
+            setPadding(ctx.dpi(16), ctx.dpi(8), ctx.dpi(16), ctx.dpi(8))
             isClickable = true
-            contentDescription = if (on) "On" else "Off"
-            addView(thumb, FrameLayout.LayoutParams(ctx.dpi(24), ctx.dpi(24),
-                Gravity.CENTER_VERTICAL or if (on) Gravity.END else Gravity.START).also {
-                it.marginStart = ctx.dpi(4); it.marginEnd = ctx.dpi(4)
+            background = Glass.ripple(ctx, null, 8)
+            addView(coverView(book, 44, 66, 4).also {
+                (it.layoutParams as LinearLayout.LayoutParams).marginEnd = ctx.dpi(12)
             })
-            setOnClickListener { onToggle() }
-        }.also { it.layoutParams = LinearLayout.LayoutParams(ctx.dpi(52), ctx.dpi(32)) }
+            addView(texts, LinearLayout.LayoutParams(0, wc, 1f))
+            if (badge.isNotBlank()) {
+                addView(badgeView(badge), LinearLayout.LayoutParams(wc, ctx.dpi(18)).also { it.marginStart = ctx.dpi(8) })
+            }
+            setOnClickListener { openDetail(book) }
+        }
+        return LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(row, LinearLayout.LayoutParams(mp, wc))
+            addView(divider(72))
+        }
     }
 
     private fun sourceName(id: String): String =
         SourceStore.byId(ctx, id)?.name ?: id
 
+    private fun kindWord(): String = if (kind == SourceKind.NOVEL) "novel" else "webtoon"
+
     // ---------------------------------------------------------------- sections
 
-    fun refresh() = render()
+    fun refresh() = render(preserveScroll = section != Section.UPDATES &&
+        section != Section.LIBRARY && section != Section.EXTENSIONS)
 
-    /** Called once when the app opens: library new chapters land in Updates. */
+    /**
+     * Called once when the app opens. Browse jobs are enqueued first (the
+     * opening refresh already did, this also covers any other call order),
+     * so the library update check waits behind the grid in the engine's
+     * serial queue and never blocks the first books.
+     */
     fun autoCheckUpdates() {
         if (autoCheckDone) return
         autoCheckDone = true
+        if (section == Section.BROWSE) ensureBrowseStarted()
         if (SourceStore.library(ctx).isEmpty()) return
         checkUpdates(silent = true)
     }
@@ -675,175 +907,334 @@ class ExtensionsView(private val ctx: Context) : FrameLayout(ctx) {
             if (!silent) {
                 toast(if (totalNew > 0) "$totalNew new chapter(s) found" else "No new chapters")
             }
-            render()
+            render(preserveScroll = section != Section.UPDATES)
         }
     }
 
-    private fun render() {
-        refreshChrome()
-        val keepScrollY = if (section == Section.BROWSE) scroll.scrollY else 0
+    private fun render(preserveScroll: Boolean = false) {
+        val scrollY = if (preserveScroll) scroll.scrollY else 0
+        refreshSectionTabs()
+        browseBar.visibility = if (section == Section.BROWSE) View.VISIBLE else View.GONE
         content.removeAllViews()
         when (section) {
             Section.BROWSE -> renderBrowse()
             Section.UPDATES -> renderUpdates()
             Section.LIBRARY -> renderLibrary()
             Section.EXTENSIONS -> renderExtensions()
-            Section.SEARCH -> { /* search fills content itself */ }
+            Section.SEARCH -> renderSearch()
             Section.DETAIL -> renderDetail()
         }
-        when {
-            // Browse re-renders as each source answers; keep the reader's place.
-            section == Section.BROWSE && keepScrollY > 0 ->
-                scroll.post { scroll.scrollTo(0, keepScrollY) }
-            section != Section.SEARCH -> scroll.scrollTo(0, 0)
+        if (preserveScroll) {
+            scroll.post { scroll.scrollTo(0, scrollY) }
+        } else {
+            scroll.scrollTo(0, 0)
         }
     }
 
     // ---------------------------------------------------------------- browse
 
-    /**
-     * Start loading the current kind+feed if it is not already loaded or
-     * loading. Returns true when a load started (its first snapshot
-     * re-renders Browse, so the caller should stop drawing).
-     */
-    private fun ensureBrowse(force: Boolean = false): Boolean {
-        val key = "$kind|$browseLatest"
-        if (!force && browseKey == key) return false
-        browseKey = key
-        BrowseFeedLoader.load(ctx, kind, browseLatest, force) { sections ->
-            if (browseKey != key) return@load
-            browseSections = sections
-            if (section == Section.BROWSE) render()
+    private fun browseKey(source: SourceDef): String =
+        "${kind.name}|${if (browseLatest) "latest" else "popular"}|${source.id}"
+
+    private fun browseSources(): List<SourceDef> =
+        SourceStore.all(ctx).filter { it.kind == kind && it.enabled }
+
+    private fun isFreshBrowseEntry(entry: BrowseEntry): Boolean {
+        val ttl = if (entry.error != null || entry.books.isEmpty()) 2 * 60_000L else 30 * 60_000L
+        return System.currentTimeMillis() - entry.at < ttl
+    }
+
+    // On-disk browse cache: same Prefs key and JSON shape as
+    // BrowseFeedLoader, so a list saved by either implementation is read
+    // back by the other. Only a good, non-empty list is ever written; a
+    // failed or empty refresh leaves the saved list untouched.
+    private fun diskBrowseKey(source: SourceDef, latest: Boolean): String =
+        "extBrowseCache:${source.id}:${if (latest) "LATEST" else "POPULAR"}"
+
+    private fun readDiskBrowse(source: SourceDef, latest: Boolean): BrowseEntry? {
+        return try {
+            val raw = Prefs.get(ctx, diskBrowseKey(source, latest), "")
+            if (raw.isBlank()) return null
+            val o = JSONObject(raw)
+            val arr = o.optJSONArray("books") ?: return null
+            val books = ArrayList<SourceBook>()
+            for (i in 0 until arr.length()) {
+                val b = arr.optJSONObject(i) ?: continue
+                val title = b.optString("title").trim()
+                val url = b.optString("url").trim()
+                if (title.isEmpty() || !url.startsWith("http")) continue
+                books.add(SourceBook(
+                    source.id, source.kind, title, url,
+                    b.optString("cover").trim(), b.optString("author").trim()
+                ))
+            }
+            if (books.isEmpty()) null else BrowseEntry(
+                books, null,
+                // A saved time in the future (clock change) counts as now,
+                // so the list still goes stale 30 minutes later.
+                minOf(o.optLong("updatedAt"), System.currentTimeMillis())
+            )
+        } catch (_: Exception) {
+            null
         }
-        return true
+    }
+
+    private fun writeDiskBrowse(source: SourceDef, latest: Boolean, books: List<SourceBook>, at: Long) {
+        try {
+            val arr = JSONArray()
+            books.forEach { b ->
+                arr.put(JSONObject().apply {
+                    put("title", b.title); put("url", b.url); put("cover", b.cover)
+                    put("author", b.author)
+                })
+            }
+            val o = JSONObject().apply {
+                put("updatedAt", at)
+                put("books", arr)
+            }
+            Prefs.put(ctx, diskBrowseKey(source, latest), o.toString())
+        } catch (_: Exception) {
+        }
+    }
+
+    /**
+     * Enqueue a fetch for every current source that has no fresh cached
+     * list. A stale saved list still shows at once and refreshes behind
+     * the books on screen; a source with no list URL is never fetched
+     * (renderBrowse shows the honest note instead). Browse jobs go into
+     * the engine's serial queue here, before autoCheckUpdates enqueues
+     * the library check behind them.
+     */
+    private fun ensureBrowseStarted() {
+        browseSources().forEach { source ->
+            val listUrl = if (browseLatest) source.latestUrl else source.popularUrl
+            if (listUrl.isBlank()) return@forEach
+            val key = browseKey(source)
+            if (key in browseLoading) return@forEach
+            // First sight of this feed in this session: seed from disk so
+            // reopening the app shows books without waiting for a fetch.
+            if (key !in browseCache) {
+                readDiskBrowse(source, browseLatest)?.let { browseCache[key] = it }
+            }
+            val entry = browseCache[key]
+            if (key !in browseForceFetch && entry != null && isFreshBrowseEntry(entry)) {
+                return@forEach
+            }
+            startBrowseFetch(source, key)
+        }
+    }
+
+    private fun startBrowseFetch(source: SourceDef, key: String) {
+        val fetchKind = kind
+        val fetchLatest = browseLatest
+        val generation = browseGeneration[key] ?: 0
+        // Books already on screen (saved or stale) survive a failed or
+        // empty refresh; they are only replaced by a good new list.
+        val previousBooks = browseCache[key]?.books ?: emptyList()
+        browseForceFetch.remove(key)
+        browseLoading.add(key)
+        SourceEngine.browse(ctx, source, fetchLatest) { books, error ->
+            if ((browseGeneration[key] ?: 0) != generation) return@browse
+            browseLoading.remove(key)
+            val now = System.currentTimeMillis()
+            browseCache[key] = when {
+                error == null && books.isNotEmpty() -> {
+                    writeDiskBrowse(source, fetchLatest, books, now)
+                    BrowseEntry(books, null, now)
+                }
+                previousBooks.isNotEmpty() -> BrowseEntry(
+                    previousBooks,
+                    error ?: "No ${if (fetchLatest) "Latest" else "Popular"} books came back.",
+                    now
+                )
+                else -> BrowseEntry(books, error, now)
+            }
+            // Sections fill in one by one as the serial queue answers;
+            // keep the reader's scroll place while they do.
+            if (section == Section.BROWSE && kind == fetchKind && browseLatest == fetchLatest) {
+                render(preserveScroll = true)
+            }
+        }
+    }
+
+    /**
+     * Refresh refetches the visible feed; sources already loading keep
+     * going. Books on screen stay on screen while it runs, and stay if
+     * the refresh fails (with a note and Try again).
+     */
+    private fun refreshBrowse() {
+        browseSources().forEach { source ->
+            val key = browseKey(source)
+            if (key !in browseLoading) {
+                browseGeneration[key] = (browseGeneration[key] ?: 0) + 1
+                browseForceFetch.add(key)
+            }
+        }
+        render(preserveScroll = true)
+    }
+
+    /** Try again refetches only this source, keeping any books on screen. */
+    private fun retryBrowse(source: SourceDef) {
+        val key = browseKey(source)
+        if (key !in browseLoading) {
+            browseGeneration[key] = (browseGeneration[key] ?: 0) + 1
+            browseForceFetch.add(key)
+        }
+        render(preserveScroll = true)
     }
 
     private fun renderBrowse() {
-        if (ensureBrowse()) return
-        // Popular | Latest underline toggle + Refresh, same quiet style as
-        // the Novel|Webtoon tabs. Plain state changes, no animation.
-        val row = LinearLayout(ctx).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(ctx.dpi(16), ctx.dpi(12), ctx.dpi(16), ctx.dpi(2))
-        }
-        listOf(false to "Popular", true to "Latest").forEach { (latest, text) ->
-            val selected = browseLatest == latest
-            val tab = LinearLayout(ctx).apply {
-                orientation = LinearLayout.VERTICAL
-                isClickable = true
-                background = pressedBg(8)
-                addView(TextView(ctx).apply {
-                    this.text = text
-                    textSize = 15f
-                    typeface = if (selected) bold else medium
-                    setTextColor(if (selected) UiTheme.text else UiTheme.dim)
-                    setPadding(0, ctx.dpi(4), 0, ctx.dpi(6))
-                }, LinearLayout.LayoutParams(wc, wc))
-                addView(View(ctx).apply {
-                    setBackgroundColor(if (selected) UiTheme.accent else 0)
-                }, LinearLayout.LayoutParams(mp, ctx.dpi(2)))
-                setOnClickListener {
-                    if (browseLatest != latest) {
-                        browseLatest = latest
-                        browseSections = emptyList()
-                        render()
-                    }
-                }
-            }
-            row.addView(tab, LinearLayout.LayoutParams(wc, wc).also { it.marginEnd = ctx.dpi(24) })
-        }
-        row.addView(View(ctx), LinearLayout.LayoutParams(0, 1, 1f))
-        row.addView(TextView(ctx).apply {
-            text = "Refresh"
-            textSize = 14f
-            typeface = medium
-            setTextColor(UiTheme.accent)
-            setPadding(ctx.dpi(10), ctx.dpi(6), ctx.dpi(2), ctx.dpi(6))
-            background = pressedBg(8)
-            isClickable = true
-            setOnClickListener { ensureBrowse(force = true) }
-        }, LinearLayout.LayoutParams(wc, wc))
-        content.addView(row, LinearLayout.LayoutParams(mp, wc))
-
-        if (browseSections.isEmpty()) {
+        val sources = browseSources()
+        if (sources.isEmpty()) {
             content.addView(emptyState(
-                Ic.GLOBE, "Nothing to browse yet",
-                "No ${if (kind == SourceKind.NOVEL) "novel" else "webtoon"} extension is switched on. " +
-                    "Install or switch one on in Extensions, and its popular books will show up here."
-            ), LinearLayout.LayoutParams(mp, wc))
+                "No ${kindWord()} extension is switched on",
+                "Turn one on to see popular and latest books here.",
+                "Open Extensions"
+            ) { section = Section.EXTENSIONS; render() })
             return
         }
-        browseSections.forEach { browseSection ->
-            content.addView(label(browseSection.headerText()))
-            when {
-                browseSection.books.isNotEmpty() -> {
-                    if (browseSection.message.isNotBlank()) {
-                        content.addView(emptyText(browseSection.message))
-                    }
-                    val expanded = browseSection.source.id in browseExpanded
-                    val shown = if (expanded) browseSection.books
-                        else browseSection.books.take(6)
-                    content.addView(bookGrid(shown.map { book ->
-                        Triple(book, browseSection.source.name, "")
-                    }), LinearLayout.LayoutParams(mp, wc))
-                    if (browseSection.books.size > 6) {
-                        content.addView(TextView(ctx).apply {
-                            text = if (expanded) "See less" else "See all"
-                            textSize = 14f
-                            typeface = medium
-                            setTextColor(cAccent)
-                            setPadding(ctx.dpi(12), ctx.dpi(8), ctx.dpi(12), ctx.dpi(8))
-                            background = pressedBg(8)
-                            isClickable = true
-                            setOnClickListener {
-                                if (expanded) browseExpanded.remove(browseSection.source.id)
-                                else browseExpanded.add(browseSection.source.id)
-                                render()
-                            }
-                        }, LinearLayout.LayoutParams(wc, wc))
-                    }
-                }
-                browseSection.status == BrowseStatus.LOADING -> {
-                    // Static placeholder cells while a source loads. No animation.
-                    val cells = LinearLayout(ctx).apply {
-                        orientation = LinearLayout.HORIZONTAL
-                        setPadding(ctx.dpi(12), ctx.dpi(2), ctx.dpi(12), ctx.dpi(6))
-                    }
-                    repeat(3) { i ->
-                        cells.addView(FrameLayout(ctx).apply {
-                            background = GradientDrawable().apply {
-                                setColor(UiTheme.surfaceHigh)
-                                cornerRadius = ctx.dpf(8)
-                            }
-                        }, LinearLayout.LayoutParams(0, ctx.dpi(150), 1f).also {
-                            if (i < 2) it.marginEnd = ctx.dpi(8)
-                        })
-                    }
-                    content.addView(cells, LinearLayout.LayoutParams(mp, wc))
-                    content.addView(emptyText("Loading books…"))
-                }
-                else -> content.addView(emptyText(
-                    browseSection.message.ifBlank {
-                        "No books came back from ${browseSection.source.name}."
-                    }
-                ))
+        ensureBrowseStarted()
+        val feedWord = if (browseLatest) "Latest" else "Popular"
+        sources.forEach { source ->
+            val listUrl = if (browseLatest) source.latestUrl else source.popularUrl
+            val key = browseKey(source)
+            val entry = browseCache[key]
+            val loading = key in browseLoading
+            val status = when {
+                listUrl.isBlank() -> "No $feedWord list"
+                entry == null || (loading && entry.books.isEmpty()) -> "Loading…"
+                entry.error != null && entry.books.isEmpty() -> "Failed"
+                entry.books.size == 1 ->
+                    if (loading) "1 book · Refreshing…" else "1 book"
+                loading -> "${entry.books.size} books · Refreshing…"
+                else -> "${entry.books.size} books"
             }
+            content.addView(sourceHeading(source.name, status), LinearLayout.LayoutParams(mp, wc))
+            when {
+                listUrl.isBlank() -> content.addView(bodyText(
+                    "${source.name} does not provide a $feedWord list. Use search for this source."
+                ), LinearLayout.LayoutParams(mp, wc))
+                entry == null || (loading && entry.books.isEmpty()) -> {
+                    content.addView(bodyText("Loading books from ${source.name}…"),
+                        LinearLayout.LayoutParams(mp, wc))
+                    content.addView(placeholderGridRow(), LinearLayout.LayoutParams(mp, wc))
+                }
+                entry.books.isNotEmpty() -> {
+                    // Saved books stay on screen while a refresh runs, and
+                    // stay with this note if the refresh failed or came
+                    // back empty; Try again refetches only this source.
+                    if (entry.error != null && !loading) {
+                        content.addView(bodyText(
+                            "Could not refresh ${source.name}. Showing saved books. ${entry.error}"
+                        ), LinearLayout.LayoutParams(mp, wc))
+                        content.addView(textButton("Try again") { retryBrowse(source) },
+                            LinearLayout.LayoutParams(wc, ctx.dpi(44)).also {
+                                it.marginStart = ctx.dpi(16)
+                            })
+                    }
+                    val expanded = key in browseExpanded
+                    val shown = if (expanded) entry.books else entry.books.take(6)
+                    content.addView(
+                        bookGrid(shown, sub = { book ->
+                            if (book.author.isNotBlank()) book.author else source.name
+                        }),
+                        LinearLayout.LayoutParams(mp, wc)
+                    )
+                    if (entry.books.size > 6) {
+                        content.addView(
+                            textButton(if (expanded) "See less" else "See all") {
+                                if (expanded) browseExpanded.remove(key)
+                                else browseExpanded.add(key)
+                                render(preserveScroll = true)
+                            },
+                            LinearLayout.LayoutParams(wc, ctx.dpi(44)).also {
+                                it.marginStart = ctx.dpi(16)
+                            }
+                        )
+                    }
+                }
+                entry.error != null -> content.addView(emptyState(
+                    "Could not load ${source.name}",
+                    "Could not load the $feedWord list from ${source.name}. ${entry.error}",
+                    "Try again", topPadDp = 4
+                ) { retryBrowse(source) }, LinearLayout.LayoutParams(mp, wc))
+                else -> content.addView(emptyState(
+                    "No books found on ${source.name}",
+                    "No books came back from ${source.name}. The list page may have changed — " +
+                        "try Refresh, or use search.",
+                    "Try again", topPadDp = 4
+                ) { retryBrowse(source) }, LinearLayout.LayoutParams(mp, wc))
+            }
+        }
+        content.addView(View(ctx), LinearLayout.LayoutParams(1, ctx.dpi(16)))
+    }
+
+    // ---------------------------------------------------------------- updates / library
+
+    private fun recentEntries(): List<LibraryEntry> = SourceStore.library(ctx)
+        .filter { it.kind == kind && it.lastReadAt > 0 && it.lastChapterUrl.isNotBlank() }
+        .sortedByDescending { it.lastReadAt }
+        .take(5)
+
+    /** Continue reading as list rows (Updates). */
+    private fun continueReadingBlock() {
+        val recent = recentEntries()
+        if (recent.isEmpty()) return
+        content.addView(heading("Continue reading"))
+        recent.forEach { e ->
+            val row = bookRow(e.toBook(), "Continue: ${e.lastChapterTitle}")
+            // bookRow wraps the tappable row plus its divider.
+            (row as LinearLayout).getChildAt(0).setOnClickListener { continueBook(e) }
+            content.addView(row, LinearLayout.LayoutParams(mp, wc))
         }
     }
 
-    private fun continueReadingBlock() {
-        val recent = SourceStore.library(ctx)
-            .filter { it.kind == kind && it.lastReadAt > 0 && it.lastChapterUrl.isNotBlank() }
-            .sortedByDescending { it.lastReadAt }
-            .take(5)
+    /** Continue reading as a cover strip (Library). */
+    private fun continueStrip() {
+        val recent = recentEntries()
         if (recent.isEmpty()) return
-        content.addView(label("Continue reading"))
-        recent.forEach { e ->
-            val row = bookRow(e.toBook(), "Continue: ${e.lastChapterTitle}")
-            row.setOnClickListener { continueBook(e) }
-            content.addView(row, LinearLayout.LayoutParams(mp, wc))
+        content.addView(heading("Continue reading"))
+        val stripRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(ctx.dpi(16), 0, ctx.dpi(16), 0)
         }
+        recent.forEachIndexed { i, e ->
+            val book = e.toBook()
+            val item = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                isClickable = true
+                contentDescription = book.title
+                addView(coverView(book, 76, 114, 6).also {
+                    (it as FrameLayout).foreground = Glass.ripple(ctx, null, 6)
+                })
+                addView(TextView(ctx).apply {
+                    text = book.title
+                    textSize = 12f
+                    typeface = medium
+                    setTextColor(UiTheme.text)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                }, LinearLayout.LayoutParams(mp, wc).also { it.topMargin = ctx.dpi(6) })
+                addView(TextView(ctx).apply {
+                    text = e.lastChapterTitle
+                    textSize = 11f
+                    setTextColor(UiTheme.faint)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    includeFontPadding = false
+                }, LinearLayout.LayoutParams(mp, ctx.dpi(14)).also { it.topMargin = ctx.dpi(2) })
+                setOnClickListener { continueBook(e) }
+            }
+            stripRow.addView(item, LinearLayout.LayoutParams(ctx.dpi(76), wc).also {
+                if (i < recent.size - 1) it.marginEnd = ctx.dpi(12)
+            })
+        }
+        val strip = HorizontalScrollView(ctx).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = OVER_SCROLL_NEVER
+            addView(stripRow, ViewGroup.LayoutParams(wc, wc))
+        }
+        content.addView(strip, LinearLayout.LayoutParams(mp, wc))
     }
 
     private fun continueBook(entry: LibraryEntry) {
@@ -852,7 +1243,7 @@ class ExtensionsView(private val ctx: Context) : FrameLayout(ctx) {
             toast("This book's extension is not installed")
             return
         }
-        toast("⏳ Loading chapters…")
+        toast("Loading chapters…")
         SourceEngine.chapters(ctx, source, entry.toBook()) { chapters, error ->
             val idx = chapters.indexOfFirst { it.url == entry.lastChapterUrl }
             if (error == null && idx >= 0) {
@@ -862,7 +1253,7 @@ class ExtensionsView(private val ctx: Context) : FrameLayout(ctx) {
                 val single = listOf(SourceChapter(entry.lastChapterTitle, entry.lastChapterUrl))
                 onOpenChapter(source, entry.toBook(), single, 0)
             } else {
-                toast("❌ ${error ?: "Could not load the chapter list"}")
+                toast(error ?: "Could not load the chapter list")
             }
         }
     }
@@ -873,39 +1264,38 @@ class ExtensionsView(private val ctx: Context) : FrameLayout(ctx) {
             .filter { it.kind == kind }
             .sortedByDescending { it.lastCheckedAt }
         val withNew = entries.filter { it.newCount > 0 }
-        val checkBtn = TextView(ctx).apply {
-            text = if (checkingUpdates) "Checking for new chapters…" else "Check for new chapters"
-            textSize = 14f
-            typeface = medium
-            gravity = Gravity.CENTER
-            setTextColor(UiTheme.accent)
-            setPadding(ctx.dpi(14), ctx.dpi(10), ctx.dpi(14), ctx.dpi(10))
-            background = Glass.solid(ctx, UiTheme.surface, 12, UiTheme.strokeSoft)
-            isClickable = !checkingUpdates
-            setOnClickListener { checkUpdates(silent = false) }
-        }
-        content.addView(checkBtn, LinearLayout.LayoutParams(mp, wc).also {
-            it.setMargins(ctx.dpi(16), ctx.dpi(12), ctx.dpi(16), ctx.dpi(2))
+        val checkBtn = outlineButton(
+            if (checkingUpdates) "Checking for new chapters…" else "Check for new chapters",
+            enabled = !checkingUpdates
+        ) { checkUpdates(silent = false) }
+        content.addView(checkBtn, LinearLayout.LayoutParams(mp, ctx.dpi(44)).also {
+            it.setMargins(ctx.dpi(16), ctx.dpi(12), ctx.dpi(16), ctx.dpi(4))
         })
         if (entries.isEmpty()) {
             content.addView(emptyState(
-                Ic.CLOCK, "Nothing here yet",
-                "Browse popular books, open a ${if (kind == SourceKind.NOVEL) "novel" else "webtoon"}, " +
-                    "and add it to your Library. New chapters will show up here when the app opens."
-            ), LinearLayout.LayoutParams(mp, wc))
+                "Nothing here yet",
+                "Search in extensions, open a ${kindWord()}, and add it to your Library. " +
+                    "New chapters will show up here.",
+                "Browse books"
+            ) { section = Section.BROWSE; render() })
             return
         }
         if (withNew.isEmpty()) {
-            content.addView(emptyText("No new chapters. Your library is up to date."))
+            content.addView(bodyText("No new chapters. Your library is up to date."),
+                LinearLayout.LayoutParams(mp, wc))
         } else {
-            content.addView(label("New chapters"))
-            content.addView(bookGrid(withNew.map { e ->
-                Triple(e.toBook(), e.latestChapterTitle, "+${e.newCount}")
-            }), LinearLayout.LayoutParams(mp, wc))
+            content.addView(heading("New chapters"))
+            withNew.forEach { e ->
+                content.addView(bookRow(
+                    e.toBook(),
+                    "${sourceName(e.sourceId)} · ${e.latestChapterTitle}",
+                    if (e.newCount > 99) "+99" else "+${e.newCount}"
+                ), LinearLayout.LayoutParams(mp, wc))
+            }
         }
         val rest = entries.filter { it.newCount == 0 }
         if (rest.isNotEmpty()) {
-            content.addView(label("In your library"))
+            content.addView(heading("In your library"))
             rest.forEach { e ->
                 val sub = when {
                     e.lastChapterTitle.isNotBlank() -> "Last read: ${e.lastChapterTitle}"
@@ -915,47 +1305,50 @@ class ExtensionsView(private val ctx: Context) : FrameLayout(ctx) {
                 content.addView(bookRow(e.toBook(), sub), LinearLayout.LayoutParams(mp, wc))
             }
         }
+        content.addView(View(ctx), LinearLayout.LayoutParams(1, ctx.dpi(16)))
     }
 
     private fun renderLibrary() {
-        continueReadingBlock()
+        continueStrip()
         val entries = SourceStore.library(ctx).filter { it.kind == kind }
         if (entries.isEmpty()) {
             content.addView(emptyState(
-                Ic.BOOK, "Your ${if (kind == SourceKind.NOVEL) "novel" else "webtoon"} library is empty",
-                "Browse popular books or search in extensions, then add a book. It will stay here with its reading position."
-            ), LinearLayout.LayoutParams(mp, wc))
-            content.addView(TextView(ctx).apply {
-                text = "Browse books"
-                textSize = 14f
-                typeface = medium
-                gravity = Gravity.CENTER
-                setTextColor(cAccent)
-                setPadding(ctx.dpi(20), ctx.dpi(10), ctx.dpi(20), ctx.dpi(10))
-                background = Glass.solid(ctx, cIndicator, 20)
-                isClickable = true
-                setOnClickListener { section = Section.BROWSE; render() }
-            }, LinearLayout.LayoutParams(wc, wc).also {
-                it.gravity = Gravity.CENTER_HORIZONTAL
-            })
+                "Your ${kindWord()} library is empty",
+                "Books you add will stay here with your reading position.",
+                "Browse books"
+            ) { section = Section.BROWSE; render() })
             return
         }
-        content.addView(label("${entries.size} in library"))
-        content.addView(bookGrid(entries.map { e ->
-            val sub = when {
-                e.lastChapterTitle.isNotBlank() -> "Last read: ${e.lastChapterTitle}"
-                e.author.isNotBlank() -> e.author
-                else -> sourceName(e.sourceId)
+        content.addView(heading("Library · ${entries.size}"))
+        val byKey = entries.associateBy { it.sourceId + "|" + it.url }
+        content.addView(bookGrid(
+            entries.map { it.toBook() },
+            // Last read chapter if there is one, else author, else source.
+            sub = { book ->
+                val e = byKey[book.sourceId + "|" + book.url]
+                when {
+                    e != null && e.lastChapterTitle.isNotBlank() ->
+                        "Last read: ${e.lastChapterTitle}"
+                    book.author.isNotBlank() -> book.author
+                    else -> sourceName(book.sourceId)
+                }
+            },
+            badge = { book ->
+                val n = byKey[book.sourceId + "|" + book.url]?.newCount ?: 0
+                if (n > 99) "+99" else if (n > 0) "+$n" else ""
             }
-            Triple(e.toBook(), sub, if (e.newCount > 0) "+${e.newCount}" else "")
-        }), LinearLayout.LayoutParams(mp, wc))
+        ), LinearLayout.LayoutParams(mp, wc))
+        content.addView(View(ctx), LinearLayout.LayoutParams(1, ctx.dpi(16)))
     }
+
+    // ---------------------------------------------------------------- extensions
 
     private fun renderExtensions() {
         val sources = SourceStore.all(ctx).filter { it.kind == kind }
-        content.addView(label("Installed"))
+        content.addView(heading("Installed"))
         if (sources.isEmpty()) {
-            content.addView(emptyText("No ${if (kind == SourceKind.NOVEL) "novel" else "webtoon"} extensions installed."))
+            content.addView(bodyText("No ${kindWord()} extensions installed."),
+                LinearLayout.LayoutParams(mp, wc))
         }
         sources.forEach { source -> content.addView(sourceRow(source), LinearLayout.LayoutParams(mp, wc)) }
 
@@ -965,53 +1358,39 @@ class ExtensionsView(private val ctx: Context) : FrameLayout(ctx) {
         // deleted like any other extension.
         val installedIds = SourceStore.all(ctx).map { it.id }.toSet()
         val available = SourceCatalog.entries(kind).filter { it.id !in installedIds }
-        content.addView(label("Available"))
+        content.addView(heading("Available"))
         if (available.isEmpty()) {
-            content.addView(emptyText("Every available ${if (kind == SourceKind.NOVEL) "novel" else "webtoon"} extension is already installed."))
+            content.addView(bodyText("Every available ${kindWord()} extension is already installed."),
+                LinearLayout.LayoutParams(mp, wc))
         }
         available.forEach { entry ->
             content.addView(catalogRow(entry), LinearLayout.LayoutParams(mp, wc))
         }
 
-        val addBtn = TextView(ctx).apply {
-            text = "Add extension (paste script)"
-            textSize = 14f
-            typeface = bold
-            gravity = Gravity.CENTER
-            setTextColor(UiTheme.text)
-            setPadding(ctx.dpi(14), ctx.dpi(12), ctx.dpi(14), ctx.dpi(12))
-            background = Glass.solid(ctx, UiTheme.surface, 12, UiTheme.strokeSoft)
-            isClickable = true
-            setOnClickListener { addSourceDialog() }
-        }
-        content.addView(addBtn, LinearLayout.LayoutParams(mp, wc).also {
-            it.setMargins(ctx.dpi(16), ctx.dpi(14), ctx.dpi(16), ctx.dpi(8))
-        })
-        val addUrlBtn = TextView(ctx).apply {
-            text = "Add extension from URL"
-            textSize = 14f
-            typeface = bold
-            gravity = Gravity.CENTER
-            setTextColor(UiTheme.text)
-            setPadding(ctx.dpi(14), ctx.dpi(12), ctx.dpi(14), ctx.dpi(12))
-            background = Glass.solid(ctx, UiTheme.surface, 12, UiTheme.strokeSoft)
-            isClickable = true
-            setOnClickListener { addSourceFromUrlDialog() }
-        }
-        content.addView(addUrlBtn, LinearLayout.LayoutParams(mp, wc).also {
-            it.setMargins(ctx.dpi(16), 0, ctx.dpi(16), ctx.dpi(6))
-        })
-        content.addView(emptyText(
-            "An extension is a small script that knows how to list books, chapters and pages on one site. " +
+        content.addView(addExtensionRow("Add extension (paste script)") { addSourceDialog() },
+            LinearLayout.LayoutParams(mp, ctx.dpi(44)).also {
+                it.setMargins(ctx.dpi(16), ctx.dpi(16), ctx.dpi(16), 0)
+            })
+        content.addView(addExtensionRow("Add extension from URL") { addSourceFromUrlDialog() },
+            LinearLayout.LayoutParams(mp, ctx.dpi(44)).also {
+                it.setMargins(ctx.dpi(16), ctx.dpi(8), ctx.dpi(16), 0)
+            })
+        content.addView(TextView(ctx).apply {
+            text = "An extension is a small script that knows how to list books, chapters and pages on one site. " +
                 "Paste one as JSON, or give the address of a script file to download. " +
                 "Scripts only run on their own site, never on chatbot or login pages."
-        ))
+            textSize = 13f
+            setTextColor(UiTheme.dim)
+            setLineSpacing(ctx.dpf(3), 1f)
+            setPadding(ctx.dpi(16), ctx.dpi(12), ctx.dpi(16), ctx.dpi(4))
+        }, LinearLayout.LayoutParams(mp, wc))
 
-        content.addView(label("Library"))
+        content.addView(heading("Library settings"))
         val bgRow = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(ctx.dpi(16), ctx.dpi(10), ctx.dpi(16), ctx.dpi(10))
+            minimumHeight = ctx.dpi(56)
+            setPadding(ctx.dpi(16), ctx.dpi(6), ctx.dpi(16), ctx.dpi(6))
             addView(LinearLayout(ctx).apply {
                 orientation = LinearLayout.VERTICAL
                 addView(TextView(ctx).apply {
@@ -1023,26 +1402,14 @@ class ExtensionsView(private val ctx: Context) : FrameLayout(ctx) {
                 addView(TextView(ctx).apply {
                     text = "Check the library for new chapters about every 12 hours, even when the app is closed"
                     textSize = 12f
-                    setTextColor(cMuted)
+                    setTextColor(UiTheme.faint)
                     setPadding(0, ctx.dpi(2), 0, 0)
                 })
             }, LinearLayout.LayoutParams(0, wc, 1f))
-            val on = UpdateCheckJob.isEnabled(ctx)
-            addView(TextView(ctx).apply {
-                text = if (on) "ON" else "OFF"
-                textSize = 12f
-                typeface = bold
-                gravity = Gravity.CENTER
-                setTextColor(if (on) UiTheme.accent else UiTheme.faint)
-                setPadding(ctx.dpi(12), ctx.dpi(6), ctx.dpi(12), ctx.dpi(6))
-                background = if (on) Glass.solid(ctx, 0x2E8AB4F8, 10)
-                else Glass.solid(ctx, UiTheme.surface, 10, UiTheme.strokeSoft)
-                isClickable = true
-                setOnClickListener {
-                    UpdateCheckJob.setEnabled(ctx, !UpdateCheckJob.isEnabled(ctx))
-                    render()
-                }
-            }, LinearLayout.LayoutParams(wc, wc))
+            addView(toggleView(UpdateCheckJob.isEnabled(ctx)) {
+                UpdateCheckJob.setEnabled(ctx, !UpdateCheckJob.isEnabled(ctx))
+                render(preserveScroll = true)
+            }, LinearLayout.LayoutParams(ctx.dpi(54), ctx.dpi(44)).also { it.marginStart = ctx.dpi(12) })
         }
         content.addView(bgRow, LinearLayout.LayoutParams(mp, wc))
         val dlCount = ChapterDownloads.count(ctx)
@@ -1051,7 +1418,8 @@ class ExtensionsView(private val ctx: Context) : FrameLayout(ctx) {
             val dlRow = LinearLayout(ctx).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(ctx.dpi(16), ctx.dpi(10), ctx.dpi(16), ctx.dpi(10))
+                minimumHeight = ctx.dpi(44)
+                setPadding(ctx.dpi(16), 0, ctx.dpi(16), 0)
                 addView(TextView(ctx).apply {
                     text = "Downloaded chapters: $dlCount (${"%.1f".format(mb)} MB)"
                     textSize = 14f
@@ -1062,6 +1430,9 @@ class ExtensionsView(private val ctx: Context) : FrameLayout(ctx) {
                     textSize = 13f
                     typeface = bold
                     setTextColor(UiTheme.danger)
+                    gravity = Gravity.CENTER
+                    setPadding(ctx.dpi(12), 0, 0, 0)
+                    background = Glass.ripple(ctx, null, 8)
                     isClickable = true
                     setOnClickListener {
                         AlertDialog.Builder(ctx)
@@ -1069,26 +1440,27 @@ class ExtensionsView(private val ctx: Context) : FrameLayout(ctx) {
                             .setMessage("Downloaded chapters will be removed from this phone. Your library stays.")
                             .setPositiveButton("Delete") { _, _ ->
                                 ChapterDownloads.deleteAll(ctx)
-                                render()
+                                render(preserveScroll = true)
                             }
                             .setNegativeButton("Cancel", null)
                             .show()
                     }
-                })
+                }, LinearLayout.LayoutParams(wc, ctx.dpi(44)))
             }
             content.addView(dlRow, LinearLayout.LayoutParams(mp, wc))
         }
 
         // The standalone reader apps the old home screen launched stay reachable.
-        content.addView(label("Other readers"))
+        content.addView(heading("Other readers"))
         listOf(Hub.Part.WEBTOON, Hub.Part.NOVEL).forEach { part ->
             val installed = Hub.installedPackage(ctx, part) != null
             val row = LinearLayout(ctx).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = ctx.dpi(52)
                 setPadding(ctx.dpi(16), ctx.dpi(12), ctx.dpi(16), ctx.dpi(12))
                 isClickable = true
-                background = pressedBg(8)
+                background = Glass.ripple(ctx, null, 8)
                 addView(TextView(ctx).apply {
                     text = part.title
                     textSize = 15f
@@ -1107,29 +1479,82 @@ class ExtensionsView(private val ctx: Context) : FrameLayout(ctx) {
                 }
             }
             content.addView(row, LinearLayout.LayoutParams(mp, wc))
+            content.addView(divider(16))
         }
+        content.addView(View(ctx), LinearLayout.LayoutParams(1, ctx.dpi(16)))
+    }
+
+    private fun addExtensionRow(label: String, onClick: () -> Unit): View =
+        LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = Glass.ripple(ctx, Glass.solid(ctx, UiTheme.surface, 8, UiTheme.strokeSoft), 8)
+            isClickable = true
+            addView(ImageView(ctx).apply {
+                setImageDrawable(IconDrawable(Ic.PLUS, UiTheme.dim))
+            }, LinearLayout.LayoutParams(ctx.dpi(18), ctx.dpi(18)).also { it.marginStart = ctx.dpi(12) })
+            addView(TextView(ctx).apply {
+                text = label
+                textSize = 14f
+                typeface = medium
+                setTextColor(UiTheme.text)
+            }, LinearLayout.LayoutParams(wc, wc).also { it.marginStart = ctx.dpi(12) })
+            setOnClickListener { onClick() }
+        }
+
+    private fun sourceIconFrame(name: String, host: String): View {
+        val frame = FrameLayout(ctx)
+        frame.background = GradientDrawable().apply {
+            setColor(UiTheme.surfaceHigh)
+            cornerRadius = ctx.dpf(8)
+        }
+        frame.clipToOutline = true
+        frame.outlineProvider = ViewOutlineProvider.BACKGROUND
+        val letter = TextView(ctx).apply {
+            text = name.take(1).uppercase()
+            textSize = 16f
+            typeface = bold
+            setTextColor(UiTheme.dim)
+            gravity = Gravity.CENTER
+        }
+        val img = ImageView(ctx).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            visibility = View.GONE
+            val pad = ctx.dpi(7)
+            setPadding(pad, pad, pad, pad)
+        }
+        frame.addView(letter, FrameLayout.LayoutParams(mp, mp))
+        frame.addView(img, FrameLayout.LayoutParams(mp, mp))
+        Favicons.load(ctx, host) { bmp ->
+            if (bmp != null) {
+                img.setImageBitmap(bmp)
+                img.visibility = View.VISIBLE
+                letter.visibility = View.GONE
+            }
+        }
+        return frame
     }
 
     private fun catalogRow(entry: SourceCatalog.Entry): View {
         val host = try { Uri.parse(entry.baseUrl).host?.removePrefix("www.") ?: entry.baseUrl }
         catch (_: Exception) { entry.baseUrl }
-        val title = TextView(ctx).apply {
-            text = entry.name
-            textSize = 15f
-            typeface = medium
-            setTextColor(UiTheme.text)
-        }
-        val sub = TextView(ctx).apply {
-            text = "$host · ${entry.lang.uppercase()} · ${if (entry.kind == SourceKind.NOVEL) "Novel" else "Webtoon"}" +
-                if (entry.verified) "" else " · not yet phone-verified"
-            textSize = 12f
-            setTextColor(cMuted)
-            setPadding(0, ctx.dpi(2), 0, 0)
-        }
         val texts = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
-            addView(title)
-            addView(sub)
+            addView(TextView(ctx).apply {
+                text = entry.name
+                textSize = 15f
+                typeface = medium
+                setTextColor(UiTheme.text)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            })
+            addView(TextView(ctx).apply {
+                text = "$host · ${entry.lang.uppercase()} · ${if (entry.kind == SourceKind.NOVEL) "Novel" else "Webtoon"}" +
+                    if (entry.verified) "" else " · not yet phone-verified"
+                textSize = 12f
+                setTextColor(UiTheme.faint)
+                setPadding(0, ctx.dpi(2), 0, 0)
+            })
             if (entry.note.isNotBlank()) {
                 addView(TextView(ctx).apply {
                     text = entry.note
@@ -1142,55 +1567,33 @@ class ExtensionsView(private val ctx: Context) : FrameLayout(ctx) {
         val install = TextView(ctx).apply {
             text = "Install"
             textSize = 13f
-            typeface = medium
+            typeface = bold
             gravity = Gravity.CENTER
-            setTextColor(cAccent)
-            setPadding(ctx.dpi(16), 0, ctx.dpi(16), 0)
-            background = Glass.solid(ctx, cIndicator, 16)
+            setTextColor(UiTheme.accent)
+            minWidth = ctx.dpi(64)
+            setPadding(ctx.dpi(12), 0, ctx.dpi(12), 0)
+            background = Glass.ripple(ctx, null, 8)
             isClickable = true
             setOnClickListener {
                 SourceStore.addUserSource(ctx, entry.toSourceDef())
                 toast("${entry.name} installed")
-                render()
-            }
-        }
-        val iconFrame = FrameLayout(ctx)
-        iconFrame.background = GradientDrawable().apply {
-            setColor(UiTheme.surfaceHigh)
-            cornerRadius = ctx.dpf(8)
-        }
-        val iconLetter = TextView(ctx).apply {
-            text = entry.name.take(1).uppercase()
-            textSize = 16f
-            typeface = bold
-            setTextColor(UiTheme.accent)
-            gravity = Gravity.CENTER
-        }
-        val iconImg = ImageView(ctx).apply {
-            scaleType = ImageView.ScaleType.FIT_CENTER
-            visibility = View.GONE
-            val pad = ctx.dpi(7)
-            setPadding(pad, pad, pad, pad)
-        }
-        iconFrame.addView(iconLetter, FrameLayout.LayoutParams(mp, mp))
-        iconFrame.addView(iconImg, FrameLayout.LayoutParams(mp, mp))
-        Favicons.load(ctx, host) { bmp ->
-            if (bmp != null) {
-                iconImg.setImageBitmap(bmp)
-                iconImg.visibility = View.VISIBLE
-                iconLetter.visibility = View.GONE
+                render(preserveScroll = true)
             }
         }
         val row = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(ctx.dpi(16), 0, ctx.dpi(16), 0)
-            addView(iconFrame, LinearLayout.LayoutParams(ctx.dpi(40), ctx.dpi(40)).also { it.marginEnd = ctx.dpi(12) })
+            minimumHeight = ctx.dpi(64)
+            setPadding(ctx.dpi(16), ctx.dpi(10), ctx.dpi(16), ctx.dpi(10))
+            addView(sourceIconFrame(entry.name, host),
+                LinearLayout.LayoutParams(ctx.dpi(40), ctx.dpi(40)).also { it.marginEnd = ctx.dpi(12) })
             addView(texts, LinearLayout.LayoutParams(0, wc, 1f))
-            addView(install, LinearLayout.LayoutParams(wc, ctx.dpi(32)))
+            addView(install, LinearLayout.LayoutParams(wc, ctx.dpi(44)))
         }
-        return FrameLayout(ctx).apply {
-            addView(row, FrameLayout.LayoutParams(mp, ctx.dpi(64)))
+        return LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(row, LinearLayout.LayoutParams(mp, wc))
+            addView(divider(68))
         }
     }
 
@@ -1203,84 +1606,58 @@ class ExtensionsView(private val ctx: Context) : FrameLayout(ctx) {
                 text = source.name
                 textSize = 15f
                 typeface = medium
-                setTextColor(cText)
+                setTextColor(UiTheme.text)
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
             })
             addView(TextView(ctx).apply {
                 text = "$host · ${source.lang.uppercase()}${if (source.builtin) " · built-in" else ""}"
                 textSize = 12f
-                setTextColor(cMuted)
+                setTextColor(UiTheme.faint)
                 setPadding(0, ctx.dpi(2), 0, 0)
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
             })
-        }
-        val iconFrame = FrameLayout(ctx)
-        iconFrame.background = GradientDrawable().apply {
-            setColor(cContainer)
-            cornerRadius = ctx.dpf(8)
-        }
-        val iconLetter = TextView(ctx).apply {
-            text = source.name.take(1).uppercase()
-            textSize = 16f
-            typeface = bold
-            setTextColor(cAccent)
-            gravity = Gravity.CENTER
-        }
-        val iconImg = ImageView(ctx).apply {
-            scaleType = ImageView.ScaleType.FIT_CENTER
-            visibility = View.GONE
-            val pad = ctx.dpi(7)
-            setPadding(pad, pad, pad, pad)
-        }
-        iconFrame.addView(iconLetter, FrameLayout.LayoutParams(mp, mp))
-        iconFrame.addView(iconImg, FrameLayout.LayoutParams(mp, mp))
-        Favicons.load(ctx, host) { bmp ->
-            if (bmp != null) {
-                iconImg.setImageBitmap(bmp)
-                iconImg.visibility = View.VISIBLE
-                iconLetter.visibility = View.GONE
-            }
-        }
-        fun confirmDelete() {
-            AlertDialog.Builder(ctx)
-                .setTitle("Delete ${source.name}?")
-                .setMessage("Books from this extension stay in your library, but they cannot be opened or checked until it is added again.")
-                .setPositiveButton("Delete") { _, _ ->
-                    SourceStore.removeUserSource(ctx, source.id)
-                    render()
-                }
-                .setNegativeButton("Cancel", null)
-                .show()
         }
         val row = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(ctx.dpi(16), 0, ctx.dpi(8), 0)
-            background = pressedBg(0)
-            addView(iconFrame, LinearLayout.LayoutParams(ctx.dpi(40), ctx.dpi(40)).also { it.marginEnd = ctx.dpi(12) })
+            minimumHeight = ctx.dpi(64)
+            setPadding(ctx.dpi(16), ctx.dpi(10), ctx.dpi(16), ctx.dpi(10))
+            addView(sourceIconFrame(source.name, host),
+                LinearLayout.LayoutParams(ctx.dpi(40), ctx.dpi(40)).also { it.marginEnd = ctx.dpi(12) })
             addView(texts, LinearLayout.LayoutParams(0, wc, 1f))
-            addView(switchView(source.enabled) {
+            addView(toggleView(source.enabled) {
                 SourceStore.setEnabled(ctx, source, !source.enabled)
-                render()
-            })
+                render(preserveScroll = true)
+            }, LinearLayout.LayoutParams(ctx.dpi(54), ctx.dpi(44)))
             if (!source.builtin) {
-                // Delete lives in the overflow (and on long-press), not as a
-                // permanent red label in the row.
-                addView(ImageView(ctx).apply {
-                    setImageDrawable(IconDrawable(Ic.DOTS, cMuted))
-                    setPadding(ctx.dpi(10), ctx.dpi(10), ctx.dpi(10), ctx.dpi(10))
-                    background = pressedBg(20)
-                    contentDescription = "More options for ${source.name}"
+                addView(TextView(ctx).apply {
+                    text = "Delete"
+                    textSize = 13f
+                    typeface = bold
+                    setTextColor(UiTheme.danger)
+                    gravity = Gravity.CENTER
+                    minWidth = ctx.dpi(56)
+                    setPadding(ctx.dpi(12), 0, 0, 0)
+                    background = Glass.ripple(ctx, null, 8)
                     isClickable = true
-                    setOnClickListener { confirmDelete() }
-                }, LinearLayout.LayoutParams(ctx.dpi(40), ctx.dpi(40)))
-                setOnLongClickListener { confirmDelete(); true }
+                    setOnClickListener {
+                        AlertDialog.Builder(ctx)
+                            .setTitle("Delete ${source.name}?")
+                            .setMessage("Books from this extension stay in your library, but they cannot be opened or checked until it is added again.")
+                            .setPositiveButton("Delete") { _, _ ->
+                                SourceStore.removeUserSource(ctx, source.id)
+                                render(preserveScroll = true)
+                            }
+                            .setNegativeButton("Cancel", null)
+                            .show()
+                    }
+                }, LinearLayout.LayoutParams(wc, ctx.dpi(44)))
             }
         }
-        return FrameLayout(ctx).apply {
-            addView(row, FrameLayout.LayoutParams(mp, ctx.dpi(64)))
+        return LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(row, LinearLayout.LayoutParams(mp, wc))
+            addView(divider(68))
         }
     }
 
@@ -1290,58 +1667,133 @@ class ExtensionsView(private val ctx: Context) : FrameLayout(ctx) {
         val query = searchInput.text.toString().trim()
         if (query.isEmpty()) return
         hideKeyboard()
-        val sources = SourceStore.all(ctx).filter { it.kind == kind && it.enabled }
+        if (section == Section.DETAIL && detailReturnSection == Section.SEARCH) {
+            // This search replaces the results this book page was opened
+            // from, so Back from the book page can no longer return to
+            // them; fall back to where that earlier search started.
+            // (Without this, searchReturnSection = DETAIL and
+            // detailReturnSection = SEARCH point at each other and Back
+            // loops between the book page and the new results.)
+            detailReturnSection = fallbackSection(detailReturnFallback)
+        }
+        searchSuspendedByDetail = false
+        searchQuery = query
+        searchSections = browseSources().map { SearchSection(it) }
         section = Section.SEARCH
-        refreshChrome()
-        content.removeAllViews()
-        scroll.scrollTo(0, 0)
         val token = ++searchToken
-        content.addView(label("Searching extensions for “$query”"))
-        if (sources.isEmpty()) {
-            content.addView(emptyText(
-                "No ${if (kind == SourceKind.NOVEL) "novel" else "webtoon"} extension is switched on. " +
-                    "Turn one on in the Extensions section."
-            ))
+        render()
+        searchSections.forEach { sec -> runSearch(sec, token) }
+    }
+
+    private fun runSearch(sec: SearchSection, token: Int) {
+        SourceEngine.search(ctx, sec.source, searchQuery) { books, error ->
+            if (token != searchToken) return@search
+            sec.books = books
+            sec.error = error
+            sec.done = true
+            if (section == Section.SEARCH) render(preserveScroll = true)
+        }
+    }
+
+    private fun retrySearch(sec: SearchSection) {
+        sec.books = emptyList()
+        sec.error = null
+        sec.done = false
+        render(preserveScroll = true)
+        runSearch(sec, searchToken)
+    }
+
+    private fun renderSearch() {
+        content.addView(TextView(ctx).apply {
+            text = "Results for “$searchQuery”"
+            textSize = 15f
+            typeface = medium
+            setTextColor(UiTheme.text)
+            setPadding(ctx.dpi(16), ctx.dpi(16), ctx.dpi(16), ctx.dpi(4))
+        }, LinearLayout.LayoutParams(mp, wc))
+        if (searchSections.isEmpty()) {
+            content.addView(emptyState(
+                "No ${kindWord()} extension is switched on",
+                "Turn one on in the Extensions section, then search again.",
+                "Open Extensions", topPadDp = 16
+            ) {
+                collapseSearch()
+                section = Section.EXTENSIONS
+                render()
+            }, LinearLayout.LayoutParams(mp, wc))
             return
         }
-        var remaining = sources.size
-        sources.forEach { source ->
-            val header = label("${source.name} · Searching…")
-            content.addView(header, LinearLayout.LayoutParams(mp, wc))
-            SourceEngine.search(ctx, source, query) { books, error ->
-                if (token != searchToken) return@search
-                remaining--
-                header.text = source.name +
-                    if (error != null) " · Failed" else " · ${books.size} result${if (books.size == 1) "" else "s"}"
-                val insertAt = content.indexOfChild(header) + 1
-                if (error != null) {
-                    content.addView(emptyText("Could not search ${source.name}: $error"),
-                        insertAt, LinearLayout.LayoutParams(mp, wc))
-                } else if (books.isEmpty()) {
-                    content.addView(emptyText("No results on ${source.name}."),
-                        insertAt, LinearLayout.LayoutParams(mp, wc))
-                } else {
-                    content.addView(bookGrid(books.map { book ->
-                        Triple(book, if (book.author.isNotBlank()) book.author else source.name, "")
-                    }), insertAt, LinearLayout.LayoutParams(mp, wc))
-                }
-                if (remaining == 0) {
-                    content.addView(emptyText("Search only looks inside your extensions. " +
-                        "To search the whole web, use Workspace."),
-                        LinearLayout.LayoutParams(mp, wc))
-                }
+        searchSections.forEach { sec ->
+            val status = when {
+                !sec.done -> "Searching…"
+                sec.error != null -> "Failed"
+                sec.books.size == 1 -> "1 result"
+                else -> "${sec.books.size} results"
             }
+            content.addView(sourceHeading(sec.source.name, status), LinearLayout.LayoutParams(mp, wc))
+            when {
+                !sec.done -> content.addView(bodyText("Searching ${sec.source.name}…"),
+                    LinearLayout.LayoutParams(mp, wc))
+                sec.error != null -> {
+                    content.addView(bodyText("Could not search ${sec.source.name}. ${sec.error}"),
+                        LinearLayout.LayoutParams(mp, wc))
+                    content.addView(TextView(ctx).apply {
+                        text = "Try again"
+                        textSize = 14f
+                        typeface = bold
+                        setTextColor(UiTheme.accent)
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(ctx.dpi(16), 0, ctx.dpi(12), 0)
+                        background = Glass.ripple(ctx, null, 8)
+                        isClickable = true
+                        setOnClickListener { retrySearch(sec) }
+                    }, LinearLayout.LayoutParams(wc, ctx.dpi(44)))
+                }
+                sec.books.isEmpty() -> content.addView(bodyText("No results on ${sec.source.name}."),
+                    LinearLayout.LayoutParams(mp, wc))
+                else -> content.addView(bookGrid(sec.books, sub = { book ->
+                    if (book.author.isNotBlank()) book.author else sec.source.name
+                }), LinearLayout.LayoutParams(mp, wc))
+            }
+        }
+        if (searchSections.all { it.done }) {
+            content.addView(TextView(ctx).apply {
+                text = "Search only looks inside your extensions. To search the whole web, use Workspace."
+                textSize = 12f
+                setTextColor(UiTheme.faint)
+                setLineSpacing(ctx.dpf(2), 1f)
+                setPadding(ctx.dpi(16), ctx.dpi(16), ctx.dpi(16), ctx.dpi(16))
+            }, LinearLayout.LayoutParams(mp, wc))
         }
     }
 
     // ---------------------------------------------------------------- detail
 
     private fun openDetail(book: SourceBook) {
-        if (section != Section.DETAIL) returnSection = section
+        if (section != Section.DETAIL) {
+            if (section == Section.SEARCH && searchReturnSection == Section.DETAIL) {
+                // These results were searched from a book page that this
+                // book is about to replace, so Back from the results can
+                // no longer return to it; fall back to where that book
+                // page was opened from.
+                searchReturnSection = fallbackSection(detailReturnSection)
+            }
+            detailReturnSection = section
+        }
+        // The expanded search bar belongs to the section underneath, not
+        // the book page; suspend it and bring it back when Back leaves
+        // the book page. searchExpanded itself goes false so handleBack
+        // does not spend the first Back collapsing an invisible bar.
+        if (searchExpanded) {
+            searchExpanded = false
+            searchSuspendedByDetail = true
+            showExpandedBar(false)
+        }
         detailBook = book
         detailChapters = emptyList()
         detailError = ""
         detailLoading = true
+        downloadProgress = ""
         section = Section.DETAIL
         render()
         val source = SourceStore.byId(ctx, book.sourceId)
@@ -1371,56 +1823,105 @@ class ExtensionsView(private val ctx: Context) : FrameLayout(ctx) {
         }
     }
 
-    /** Back from a book page to the section list. Returns true if it handled the press. */
+    /**
+     * Back handling: search results return to the section search started
+     * from, a visibly expanded search bar collapses (the bar's own back
+     * arrow does the same), and a book page returns to the section it was
+     * opened from — the same leaveDetail() as its Back button, restoring
+     * a suspended search bar on the way. Returns true if it handled the
+     * press.
+     */
     fun handleBack(): Boolean {
-        if (section == Section.DETAIL || section == Section.SEARCH) {
-            section = returnSection
-            render()
-            return true
+        return when {
+            section == Section.SEARCH -> {
+                collapseSearch()
+                section = searchReturnSection
+                render()
+                true
+            }
+            searchExpanded -> {
+                collapseSearch()
+                true
+            }
+            section == Section.DETAIL -> {
+                leaveDetail()
+                true
+            }
+            else -> false
         }
-        return false
+    }
+
+    private fun leaveDetail() {
+        section = detailReturnSection
+        if (section == Section.SEARCH && searchReturnSection == Section.DETAIL) {
+            // Search was expanded on this book page but never submitted,
+            // so searchReturnSection still points here; point it back at
+            // where the results underneath actually started, or Back
+            // would loop between the results and this book page.
+            searchReturnSection = fallbackSection(detailReturnFallback)
+        }
+        if (searchSuspendedByDetail) {
+            searchSuspendedByDetail = false
+            searchExpanded = true
+            showExpandedBar(true)
+        }
+        render()
     }
 
     private fun renderDetail() {
-        val book = detailBook ?: run { section = returnSection; render(); return }
-        val back = TextView(ctx).apply {
-            text = "‹  Back"
-            textSize = 14f
-            typeface = bold
-            setTextColor(UiTheme.accent)
-            setPadding(ctx.dpi(16), ctx.dpi(12), ctx.dpi(16), ctx.dpi(4))
+        val book = detailBook ?: run {
+            section = Section.BROWSE
+            refreshSectionTabs()
+            browseBar.visibility = View.VISIBLE
+            renderBrowse()
+            return
+        }
+        val back = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(ctx.dpi(16), 0, ctx.dpi(16), 0)
             isClickable = true
-            setOnClickListener { section = returnSection; render() }
+            background = Glass.ripple(ctx, null, 8)
+            contentDescription = "Back"
+            addView(ImageView(ctx).apply {
+                setImageDrawable(IconDrawable(Ic.BACK, UiTheme.accent))
+            }, LinearLayout.LayoutParams(ctx.dpi(20), ctx.dpi(20)))
+            addView(TextView(ctx).apply {
+                text = "Back"
+                textSize = 14f
+                typeface = bold
+                setTextColor(UiTheme.accent)
+            }, LinearLayout.LayoutParams(wc, wc).also { it.marginStart = ctx.dpi(4) })
+            setOnClickListener { leaveDetail() }
         }
-        content.addView(back, LinearLayout.LayoutParams(mp, wc))
+        content.addView(back, LinearLayout.LayoutParams(wc, ctx.dpi(44)))
 
-        val title = TextView(ctx).apply {
-            text = book.title
-            textSize = 20f
-            typeface = bold
-            setTextColor(UiTheme.text)
-            setLineSpacing(0f, 1.2f)
-        }
-        val meta = TextView(ctx).apply {
-            text = buildString {
-                append(sourceName(book.sourceId))
-                if (book.author.isNotBlank()) append(" · ").append(book.author)
-                append(" · ").append(if (book.kind == SourceKind.NOVEL) "Novel" else "Webtoon")
-            }
-            textSize = 13f
-            setTextColor(UiTheme.dim)
-            setPadding(0, ctx.dpi(5), 0, 0)
-        }
         val texts = LinearLayout(ctx).apply {
             orientation = LinearLayout.VERTICAL
-            addView(title)
-            addView(meta)
+            addView(TextView(ctx).apply {
+                text = book.title
+                textSize = 19f
+                typeface = bold
+                setTextColor(UiTheme.text)
+                setLineSpacing(0f, 1f)
+            })
+            addView(TextView(ctx).apply {
+                text = buildString {
+                    append(sourceName(book.sourceId))
+                    if (book.author.isNotBlank()) append(" · ").append(book.author)
+                    append(" · ").append(if (book.kind == SourceKind.NOVEL) "Novel" else "Webtoon")
+                }
+                textSize = 13f
+                setTextColor(UiTheme.dim)
+                setPadding(0, ctx.dpi(5), 0, 0)
+            })
         }
         val head = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(ctx.dpi(16), ctx.dpi(8), ctx.dpi(16), ctx.dpi(8))
-            addView(coverView(book),
-                LinearLayout.LayoutParams(ctx.dpi(84), ctx.dpi(118)).also { it.marginEnd = ctx.dpi(14) })
+            addView(coverView(book, 84, 126, 6).also {
+                (it.layoutParams as LinearLayout.LayoutParams).marginEnd = ctx.dpi(14)
+            })
             addView(texts, LinearLayout.LayoutParams(0, wc, 1f))
         }
         content.addView(head, LinearLayout.LayoutParams(mp, wc))
@@ -1428,7 +1929,7 @@ class ExtensionsView(private val ctx: Context) : FrameLayout(ctx) {
         val entry = SourceStore.libraryEntry(ctx, book)
         val actions = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(ctx.dpi(16), ctx.dpi(6), ctx.dpi(16), ctx.dpi(4))
+            setPadding(ctx.dpi(16), ctx.dpi(12), ctx.dpi(16), 0)
         }
         val libraryBtn = TextView(ctx).apply {
             text = if (entry != null) "In Library ✓" else "Add to Library"
@@ -1436,9 +1937,12 @@ class ExtensionsView(private val ctx: Context) : FrameLayout(ctx) {
             typeface = bold
             gravity = Gravity.CENTER
             setTextColor(if (entry != null) UiTheme.text else UiTheme.accent)
-            setPadding(ctx.dpi(12), ctx.dpi(11), ctx.dpi(12), ctx.dpi(11))
-            background = if (entry != null) Glass.solid(ctx, UiTheme.surfaceHigh, 12, UiTheme.strokeSoft)
-            else Glass.solid(ctx, 0x2E8AB4F8, 12)
+            background = Glass.ripple(
+                ctx,
+                if (entry != null) Glass.solid(ctx, UiTheme.surfaceHigh, 8, UiTheme.strokeSoft)
+                else Glass.solid(ctx, accentTint, 8),
+                8
+            )
             isClickable = true
             setOnClickListener {
                 if (entry != null) {
@@ -1464,53 +1968,64 @@ class ExtensionsView(private val ctx: Context) : FrameLayout(ctx) {
                 }
             }
         }
-        actions.addView(libraryBtn, LinearLayout.LayoutParams(0, wc, 1f))
+        actions.addView(libraryBtn, LinearLayout.LayoutParams(0, ctx.dpi(44), 1f))
         val continueIdx = if (entry != null && entry.lastChapterUrl.isNotBlank())
             detailChapters.indexOfFirst { it.url == entry.lastChapterUrl } else -1
         if (continueIdx >= 0) {
-            val continueBtn = TextView(ctx).apply {
-                text = "Continue"
-                textSize = 14f
-                typeface = bold
-                gravity = Gravity.CENTER
-                setTextColor(UiTheme.text)
-                setPadding(ctx.dpi(12), ctx.dpi(11), ctx.dpi(12), ctx.dpi(11))
-                background = Glass.solid(ctx, UiTheme.surface, 12, UiTheme.strokeSoft)
-                isClickable = true
-                setOnClickListener { openChapter(book, continueIdx) }
-            }
-            actions.addView(continueBtn, LinearLayout.LayoutParams(0, wc, 1f).also { it.marginStart = ctx.dpi(10) })
+            actions.addView(outlineButton("Continue") { openChapter(book, continueIdx) },
+                LinearLayout.LayoutParams(0, ctx.dpi(44), 1f).also { it.marginStart = ctx.dpi(10) })
         }
         content.addView(actions, LinearLayout.LayoutParams(mp, wc))
         if (detailChapters.isNotEmpty()) {
-            val dlBtn = TextView(ctx).apply {
-                text = if (downloading) "Downloading…" else "Download next 10 chapters"
-                textSize = 14f
-                typeface = bold
-                gravity = Gravity.CENTER
-                setTextColor(UiTheme.text)
-                setPadding(ctx.dpi(12), ctx.dpi(11), ctx.dpi(12), ctx.dpi(11))
-                background = Glass.solid(ctx, UiTheme.surface, 12, UiTheme.strokeSoft)
-                isClickable = !downloading
-                setOnClickListener { downloadNextTen(book) }
-            }
-            content.addView(dlBtn, LinearLayout.LayoutParams(mp, wc).also {
-                it.setMargins(ctx.dpi(16), ctx.dpi(6), ctx.dpi(16), ctx.dpi(2))
+            val dlBtn = outlineButton(
+                if (downloading) "Downloading…" else "Download next 10 chapters",
+                enabled = !downloading
+            ) { downloadNextTen(book) }
+            content.addView(dlBtn, LinearLayout.LayoutParams(mp, ctx.dpi(44)).also {
+                it.setMargins(ctx.dpi(16), ctx.dpi(8), ctx.dpi(16), ctx.dpi(4))
             })
+            if (downloading && downloadProgress.isNotBlank()) {
+                downloadStatusTv = TextView(ctx).apply {
+                    text = downloadProgress
+                    textSize = 12f
+                    setTextColor(UiTheme.faint)
+                    setPadding(ctx.dpi(16), ctx.dpi(4), ctx.dpi(16), 0)
+                }
+                content.addView(downloadStatusTv, LinearLayout.LayoutParams(mp, wc))
+            } else {
+                downloadStatusTv = null
+            }
         }
 
         when {
-            detailLoading -> content.addView(emptyText("Loading chapters from ${sourceName(book.sourceId)}…"))
-            detailError.isNotBlank() -> content.addView(emptyText(detailError))
+            detailLoading -> {
+                content.addView(bodyText("Loading chapters from ${sourceName(book.sourceId)}…"),
+                    LinearLayout.LayoutParams(mp, wc))
+                repeat(5) {
+                    val placeholder = FrameLayout(ctx).apply {
+                        addView(View(ctx).apply {
+                            background = Glass.solid(ctx, UiTheme.surfaceHigh, 4)
+                        }, FrameLayout.LayoutParams(ctx.dpi(160), ctx.dpi(12), Gravity.CENTER_VERTICAL).also {
+                            it.marginStart = ctx.dpi(16)
+                        })
+                    }
+                    content.addView(placeholder, LinearLayout.LayoutParams(mp, ctx.dpi(48)))
+                    content.addView(divider(16))
+                }
+            }
+            detailError.isNotBlank() -> content.addView(emptyState(
+                "Could not load chapters",
+                detailError,
+                "Try again", topPadDp = 16
+            ) { openDetail(book) }, LinearLayout.LayoutParams(mp, wc))
             else -> {
                 val orderRow = LinearLayout(ctx).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    setPadding(ctx.dpi(16), ctx.dpi(12), ctx.dpi(16), ctx.dpi(4))
+                    setPadding(ctx.dpi(16), ctx.dpi(4), ctx.dpi(4), 0)
                     addView(TextView(ctx).apply {
                         text = "${detailChapters.size} chapters"
                         textSize = 13f
-                        typeface = bold
                         setTextColor(UiTheme.dim)
                     }, LinearLayout.LayoutParams(0, wc, 1f))
                     addView(TextView(ctx).apply {
@@ -1518,9 +2033,12 @@ class ExtensionsView(private val ctx: Context) : FrameLayout(ctx) {
                         textSize = 13f
                         typeface = bold
                         setTextColor(UiTheme.accent)
+                        gravity = Gravity.CENTER
+                        setPadding(ctx.dpi(12), 0, ctx.dpi(12), 0)
+                        background = Glass.ripple(ctx, null, 8)
                         isClickable = true
                         setOnClickListener { latestFirst = !latestFirst; render() }
-                    })
+                    }, LinearLayout.LayoutParams(wc, ctx.dpi(44)))
                 }
                 content.addView(orderRow, LinearLayout.LayoutParams(mp, wc))
                 val indices = detailChapters.indices.toList()
@@ -1531,9 +2049,10 @@ class ExtensionsView(private val ctx: Context) : FrameLayout(ctx) {
                     val row = LinearLayout(ctx).apply {
                         orientation = LinearLayout.HORIZONTAL
                         gravity = Gravity.CENTER_VERTICAL
-                        setPadding(ctx.dpi(16), ctx.dpi(11), ctx.dpi(16), ctx.dpi(11))
+                        minimumHeight = ctx.dpi(48)
+                        setPadding(ctx.dpi(16), ctx.dpi(2), ctx.dpi(16), ctx.dpi(2))
                         isClickable = true
-                        background = pressedBg(8)
+                        background = Glass.ripple(ctx, null, 8)
                         addView(TextView(ctx).apply {
                             text = chapter.title
                             textSize = 14f
@@ -1547,8 +2066,7 @@ class ExtensionsView(private val ctx: Context) : FrameLayout(ctx) {
                                 textSize = 11f
                                 typeface = bold
                                 setTextColor(UiTheme.accent)
-                                setPadding(0, 0, ctx.dpi(10), 0)
-                            })
+                            }, LinearLayout.LayoutParams(wc, wc).also { it.marginEnd = ctx.dpi(10) })
                         }
                         val isDownloaded = chapter.url in detailDownloaded
                         addView(TextView(ctx).apply {
@@ -1556,7 +2074,10 @@ class ExtensionsView(private val ctx: Context) : FrameLayout(ctx) {
                             textSize = 12f
                             typeface = bold
                             setTextColor(if (isDownloaded) UiTheme.accent else UiTheme.dim)
-                            setPadding(ctx.dpi(8), ctx.dpi(6), 0, ctx.dpi(6))
+                            gravity = Gravity.CENTER
+                            minWidth = ctx.dpi(44)
+                            setPadding(ctx.dpi(8), 0, 0, 0)
+                            background = Glass.ripple(ctx, null, 8)
                             isClickable = true
                             setOnClickListener {
                                 if (isDownloaded) {
@@ -1575,10 +2096,11 @@ class ExtensionsView(private val ctx: Context) : FrameLayout(ctx) {
                                     downloadChapters(book, listOf(chapter))
                                 }
                             }
-                        })
+                        }, LinearLayout.LayoutParams(wc, ctx.dpi(44)))
                         setOnClickListener { openChapter(book, i) }
                     }
                     content.addView(row, LinearLayout.LayoutParams(mp, wc))
+                    content.addView(divider(16))
                 }
             }
         }
@@ -1607,29 +2129,33 @@ class ExtensionsView(private val ctx: Context) : FrameLayout(ctx) {
             return
         }
         if (downloading) {
-            toast("⏳ A download is already running")
+            toast("A download is already running")
             return
         }
         downloading = true
+        downloadProgress = "0 of ${chapters.size} downloaded"
         render()
         toast("Downloading ${chapters.size} chapter(s)…")
         ChapterDownloads.downloadRun(ctx, source, book, chapters,
             progress = { doneCount, total ->
+                downloadProgress = "$doneCount of $total downloaded"
                 if (section == Section.DETAIL && detailBook?.url == book.url) {
                     detailDownloaded = ChapterDownloads
                         .downloadedChapterUrls(ctx, book.sourceId, book.url)
-                    if (doneCount == total) render()
+                    downloadStatusTv?.text = downloadProgress
+                    if (doneCount == total) render(preserveScroll = true)
                 }
             },
             done = { ok, failed ->
                 downloading = false
+                downloadProgress = ""
                 detailDownloaded = ChapterDownloads
                     .downloadedChapterUrls(ctx, book.sourceId, book.url)
                 toast(
                     if (failed == 0) "Downloaded $ok chapter(s). They open offline."
                     else "Downloaded $ok, failed $failed"
                 )
-                if (section == Section.DETAIL) render()
+                if (section == Section.DETAIL) render(preserveScroll = true)
             })
     }
 
@@ -1689,9 +2215,6 @@ class ExtensionsView(private val ctx: Context) : FrameLayout(ctx) {
                         c.readTimeout = 12000
                         c.instanceFollowRedirects = true
                         c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14; Mobile)")
-                // WEBTOON covers need a webtoons.com Referer or the CDN refuses.
-                if (url.contains("pstatic.net") || url.contains("webtoon-phinf"))
-                    c.setRequestProperty("Referer", "https://www.webtoons.com/")
                         if (c.responseCode != 200) null
                         else c.inputStream.use { it.readBytes().toString(Charsets.UTF_8) }
                     } catch (_: Exception) { null }
@@ -1727,6 +2250,7 @@ class ExtensionsView(private val ctx: Context) : FrameLayout(ctx) {
         }
         SourceStore.addUserSource(ctx, source)
         kind = source.kind
+        storeKind()
         section = Section.EXTENSIONS
         refreshKindTabs()
         render()
