@@ -3105,6 +3105,51 @@ return t.length>=40?'TXT:'+t:'';
     private var forceLoadHandler: ScriptHandler? = null
     private var unlockCopyHandler: ScriptHandler? = null
 
+    // ---- User scripts (Via-style). SAFETY: scripts are registered/injected
+    // ONLY on novelWv (the reader pane). chatWv, aheadChatWv and prefetchWv
+    // never get them, and ScriptCore.shouldRun re-checks the pane + host.
+    private val userScriptHandlers = ArrayList<ScriptHandler>()
+    private val userScriptInjected = HashSet<String>()
+    private var lastScriptUrl = ""
+
+    /** (Re)registers document-start user scripts on the reader pane only. */
+    private fun applyUserScripts() {
+        try {
+            userScriptHandlers.forEach { try { it.remove() } catch (_: Exception) {} }
+            userScriptHandlers.clear()
+            if (!::novelWv.isInitialized) return
+            if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return
+            for (s in UserScripts.all(this)) {
+                if (!s.enabled || s.runAt != "document-start") continue
+                // The wrapper itself checks sites + protected (chatbot) hosts.
+                userScriptHandlers.add(
+                    WebViewCompat.addDocumentStartJavaScript(
+                        novelWv, ScriptCore.wrap(s, "document-start"), setOf("*")
+                    )
+                )
+            }
+        } catch (_: Exception) { }
+    }
+
+    /**
+     * Injects user scripts into the reader page. [all] = also document-start
+     * scripts (SPA chapter change, where no new document load happens).
+     */
+    private fun injectUserScripts(url: String?, all: Boolean = false) {
+        val u = url ?: return
+        if (!::novelWv.isInitialized) return
+        for (s in UserScripts.all(this)) {
+            if (!all && s.runAt == "document-start" &&
+                WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
+            ) continue
+            if (!ScriptCore.shouldRun(s, ScriptCore.Pane.READER, u)) continue
+            val key = s.id + "@" + u
+            if (!userScriptInjected.add(key)) continue
+            if (userScriptInjected.size > 400) userScriptInjected.clear()
+            try { novelWv.evaluateJavascript(ScriptCore.wrap(s, u), null) } catch (_: Exception) { }
+        }
+    }
+
     // ---- Auto chatbot adapter: remembers, per chatbot site, that script clicks are ignored and only a real
     // touch sends. The first time costs one failed click + a rescue tap; from then on the tap comes straight away.
     private fun chatHost(): String = try {
@@ -3667,6 +3712,8 @@ return t.length>=40?'TXT:'+t:'';
         novelWv.webChromeClient = NovelChrome()
         applyForceLoadImages()
         applyUnlockCopy(injectNow = false)
+        applyUserScripts()
+        FilterEngine.updateIfDue(this)
         Js.sendHoldMs = sendHoldPref()
         CrashLog.install(this)
         chatWv.webViewClient = ChatClient()
@@ -6265,6 +6312,13 @@ return t.length>=40?'TXT:'+t:'';
         override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
             super.doUpdateVisitedHistory(view, url, isReload)
             if (isReload || url.isNullOrBlank()) return
+            // SPA readers swap chapters without a page load: re-run user
+            // scripts for the new chapter URL (reader pane only).
+            if (view === novelWv && url != lastScriptUrl) {
+                val first = lastScriptUrl.isEmpty()
+                lastScriptUrl = url
+                if (!first) handler.postDelayed({ injectUserScripts(url, all = true) }, 350L)
+            }
             handler.postDelayed({
                 try {
                     novelWv.evaluateJavascript(Js.NAV_LEARN, null)
@@ -6343,6 +6397,8 @@ return t.length>=40?'TXT:'+t:'';
         override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
             if (view === novelWv && url != null) {
                 AdBlock.pageHost = Uri.parse(url).host?.lowercase()
+                FilterEngine.pageBlockedCount = 0
+                lastScriptUrl = url
                 // Processed images belong to the current page only; never reuse them on another chapter.
                 WebModeTextRemovalCache.clear(this@MainActivity)
             }
@@ -6375,6 +6431,7 @@ return t.length>=40?'TXT:'+t:'';
         }
 
         override fun onPageFinished(view: WebView?, url: String?) {
+            if (view === novelWv) injectUserScripts(url)
             if (Prefs.adblock(this@MainActivity) && AdBlock.cosmeticEnabled && !AdBlock.exempt(Uri.parse(url ?: "").host)) {
                 view?.evaluateJavascript(AdBlock.cosmeticJs(Uri.parse(url ?: "").host), null)
             }
@@ -10099,7 +10156,8 @@ Do not invent text. Keep each translation short enough to fit a speech bubble.
             "🧠 What the App Learned About This Site",
             "🔬 OCR Log — copy everything",
             "🧹 Clear OCR Log (then reproduce the problem)",
-            menuDetectorLabel(), menuRealtimeAutoOcrLabel(), menuEngine2Label(), menuUnlockCopyLabel()
+            menuDetectorLabel(), menuRealtimeAutoOcrLabel(), menuEngine2Label(), menuUnlockCopyLabel(),
+            "Scripts", "Ad blocking"
         )
         // Rows that are not offered here. Their underlying features and code remain unchanged.
         val hidden = setOf(2, 6, 8, 10, 11, 13, 17, 18, 25)
@@ -10108,7 +10166,8 @@ Do not invent text. Keep each translation short enough to fit a speech bubble.
             7 to Ic.RELOAD, 9 to Ic.MOON, 12 to Ic.SPARK, 14 to Ic.TRANSLATE, 15 to Ic.SHIELD,
             16 to Ic.RELOAD, 19 to Ic.BOOK, 20 to Ic.TEXT, 21 to Ic.SLIDERS, 23 to Ic.TEXT, 24 to Ic.LOCK,
             27 to Ic.SHIELD, 28 to Ic.TEXT, 29 to Ic.SLIDERS, 30 to Ic.TRANSLATE, 31 to Ic.GLOBE, 32 to Ic.SPARK, 33 to Ic.SPARK, 34 to Ic.TRANSLATE, 35 to Ic.SPARK, 36 to Ic.TEXT, 37 to Ic.TEXT, 38 to Ic.TEXT,
-            39 to Ic.RELOAD, 40 to Ic.CLOCK, 41 to Ic.CLOCK, 22 to Ic.SEARCH, 42 to Ic.SEARCH, 43 to Ic.TRANSLATE, 44 to Ic.CLOCK, 45 to Ic.SEARCH, 46 to Ic.SPARK, 47 to Ic.SPARK, 48 to Ic.TRANSLATE, 49 to Ic.RELOAD, 50 to Ic.SEARCH, 51 to Ic.SPARK, 52 to Ic.SEARCH, 53 to Ic.SLIDERS, 54 to Ic.SPARK, 55 to Ic.TRANSLATE, 56 to Ic.SHARE, 57 to Ic.SEARCH, 58 to Ic.SEARCH, 59 to Ic.RELOAD, 60 to Ic.SEARCH, 61 to Ic.TRANSLATE, 62 to Ic.SPARK, 63 to Ic.TEXT
+            39 to Ic.RELOAD, 40 to Ic.CLOCK, 41 to Ic.CLOCK, 22 to Ic.SEARCH, 42 to Ic.SEARCH, 43 to Ic.TRANSLATE, 44 to Ic.CLOCK, 45 to Ic.SEARCH, 46 to Ic.SPARK, 47 to Ic.SPARK, 48 to Ic.TRANSLATE, 49 to Ic.RELOAD, 50 to Ic.SEARCH, 51 to Ic.SPARK, 52 to Ic.SEARCH, 53 to Ic.SLIDERS, 54 to Ic.SPARK, 55 to Ic.TRANSLATE, 56 to Ic.SHARE, 57 to Ic.SEARCH, 58 to Ic.SEARCH, 59 to Ic.RELOAD, 60 to Ic.SEARCH, 61 to Ic.TRANSLATE, 62 to Ic.SPARK, 63 to Ic.TEXT,
+            64 to Ic.SLIDERS, 65 to Ic.SHIELD
         )
         // Everyday rows stay open; everything technical lives behind one ADVANCED fold.
         val daily = listOf(
@@ -10116,7 +10175,7 @@ Do not invent text. Keep each translation short enough to fit a speech bubble.
             "LIBRARY" to listOf(0, 4, 1, 3),
             "TRANSLATE" to listOf(5, 33, 54, 7),
             "OCR" to listOf(53, 50, 57, 58, 59, 60),
-            "READER" to listOf(9, 20, 23, 63),
+            "READER" to listOf(9, 20, 23, 63, 64, 65),
             "APP" to listOf(55)
         )
         val advanced = listOf(
@@ -10268,6 +10327,18 @@ Do not invent text. Keep each translation short enough to fit a speech bubble.
                 }
                 53 -> { dlg.dismiss(); ocrModelsDialog() }
                 62 -> { dlg.dismiss(); engine2Dialog() }
+                64 -> {
+                    dlg.dismiss()
+                    BrowserToolsUi.showScripts(this) {
+                        applyUserScripts()
+                        userScriptInjected.clear()
+                        injectUserScripts(novelWv.url, all = true)
+                    }
+                }
+                65 -> {
+                    dlg.dismiss()
+                    BrowserToolsUi.showAdBlocking(this) { refresh(15, menuAdBlockLabel()) }
+                }
                 63 -> {
                     Prefs.put(this, "unlockCopy", if (unlockCopyOn()) "0" else "1")
                     applyUnlockCopy()
@@ -11225,6 +11296,10 @@ ${rows.take(220).joinToString("\n")}
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == BrowserToolsUi.IMPORT_REQUEST && resultCode == RESULT_OK) {
+            BrowserToolsUi.handleImportResult(this, data?.data)
+            return
+        }
         if (requestCode == 42 && resultCode == RESULT_OK) {
             val u = data?.data ?: return
             try {

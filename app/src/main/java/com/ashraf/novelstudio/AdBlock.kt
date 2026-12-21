@@ -35,6 +35,11 @@ object AdBlock {
     }
 
     @Volatile private var siteRules: List<SiteRule> = emptyList()
+
+    // Via-style "Enable built-in filters". Default ON keeps the original
+    // behaviour; OFF leaves only subscription/custom filters (FilterEngine)
+    // plus the user's own AdBlock rules.
+    @Volatile var builtinFiltersOn = true
     @Volatile var pageHost: String? = null   // host of the page being loaded in the reader WebView
 
     fun rulesText(ctx: Context): String = Prefs.get(ctx, "adblockRules", "")
@@ -194,6 +199,7 @@ RULES FOR YOUR ANSWER
         val page = (if (ref != "-") Uri.parse(ref).host else null) ?: pageHost
         val why = blockReason(u, page) ?: return false
         val enforce = networkEnforce
+        if (enforce) FilterEngine.pageBlockedCount++
         logEntry("${if (enforce) "BLOCK" else "WOULD-BLOCK"} [$why] type=${guessType(u, headers)} referer=$ref url=$u")
         return enforce
     }
@@ -369,6 +375,7 @@ RULES FOR YOUR ANSWER
         val ai = File(ctx.filesDir, "ai-blocklist.txt")
         if (ai.exists()) ai.forEachLine { val t = it.trim().lowercase(); if (t.isNotEmpty()) s.add(t) }
         hosts = s
+        builtinFiltersOn = FilterEngine.builtinFiltersOn(ctx)
         parseRules(Prefs.get(ctx, "adblockRules", ""))
         debugMode = (Prefs.get(ctx, "adblockDebugMode", "0").toIntOrNull() ?: 0).coerceIn(0, 3)
     }
@@ -404,14 +411,20 @@ RULES FOR YOUR ANSWER
                 r.blockHost.firstOrNull { hostMatches(rh, it) }?.let { return "rule:block-host:$it" }
             }
         }
-        PATTERNS.firstOrNull { full.contains(it) }?.let { return "pattern:$it" }
-        var h = u.host ?: return null
-        val set = hosts
-        while (h.contains('.')) {
-            if (set.contains(h)) return "host:$h"
-            h = h.substringAfter('.')
+        // A subscription/custom @@ exception also overrides the built-in rules.
+        if (FilterEngine.isExcepted(full, page)) return null
+        if (builtinFiltersOn) {
+            PATTERNS.firstOrNull { full.contains(it) }?.let { return "pattern:$it" }
+            var h = u.host ?: return FilterEngine.blockReason(full, page)
+            val set = hosts
+            while (h.contains('.')) {
+                if (set.contains(h)) return "host:$h"
+                h = h.substringAfter('.')
+            }
         }
-        return null
+        // Subscription + custom ABP filters (EasyList & friends). Chatbot/login
+        // page hosts are exempt inside FilterEngine, as before.
+        return FilterEngine.blockReason(full, page)
     }
 
     fun blocked(u: Uri): Boolean = blockReason(u) != null
@@ -428,14 +441,23 @@ RULES FOR YOUR ANSWER
             return "(function(){try{var s=document.getElementById('__nsAdStyle');if(s)s.remove();if(window.__nsAdObs)window.__nsAdObs.disconnect();}catch(e){}})();"
         }
         val keep = rs.flatMap { it.keep }.joinToString(",")
-        var sel = if (keep.isEmpty()) COSMETIC_SEL else COSMETIC_SEL.split(",").joinToString(",") { "$it:not($keep)" }
+        var sel = when {
+            !builtinFiltersOn -> ""
+            keep.isEmpty() -> COSMETIC_SEL
+            else -> COSMETIC_SEL.split(",").joinToString(",") { "$it:not($keep)" }
+        }
         val extra = rs.flatMap { it.hide }
-        if (extra.isNotEmpty()) sel += "," + extra.joinToString(",")
-        val css = sel + "{display:none!important;visibility:hidden!important;pointer-events:none!important}"
+        if (extra.isNotEmpty()) sel += (if (sel.isEmpty()) "" else ",") + extra.joinToString(",")
+        // Subscription/custom cosmetic rules (##selector) for this page.
+        val filterSel = FilterEngine.cosmeticSelectors(page)
+            .filter { it.isNotBlank() && !it.contains('{') && !it.contains('}') }
+        if (filterSel.isNotEmpty()) sel += (if (sel.isEmpty()) "" else ",") + filterSel.joinToString(",")
+        val css = if (sel.isEmpty()) "" else sel + "{display:none!important;visibility:hidden!important;pointer-events:none!important}"
         val dry = cosmeticDry
         return """(function(){
           try{
             var DRY=$dry;
+            var BUILTIN=$builtinFiltersOn;
             var KEEP=${org.json.JSONObject.quote(keep)};
             window.__nsAdLog=window.__nsAdLog||[];
             var note=function(k,e){
@@ -460,8 +482,9 @@ RULES FOR YOUR ANSWER
                 });
               }catch(e){}
             };
-            kill(document);
+            if(BUILTIN)kill(document);
             if(window.__nsAdObs)window.__nsAdObs.disconnect();
+            if(!BUILTIN)return;
             window.__nsAdObs=new MutationObserver(function(ms){
               for(var i=0;i<ms.length;i++)for(var j=0;j<ms[i].addedNodes.length;j++){
                 var n=ms[i].addedNodes[j];
