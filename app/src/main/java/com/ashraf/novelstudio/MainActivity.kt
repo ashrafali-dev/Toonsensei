@@ -3027,6 +3027,13 @@ return t.length>=40?'TXT:'+t:'';
 
     // navigation (▶ ◀ ●) — every action gets a fresh token, old callbacks with an old token are ignored
     private var navToken = 0
+    // One Next/Prev press = one chapter. While a step navigation is still
+    // landing, repeat presses in the same direction are ignored: on JS/SPA
+    // readers the chapter swaps in place almost instantly, so a second press
+    // (or an impatient re-press when nothing seemed to happen) used to
+    // advance a second chapter (1 -> 3 -> 5 on fanqienovel.com).
+    private var navStepDir = ""
+    private var navStepAt = 0L
     private var autoCopy = false
     private var polling = false
     // Next/Prev: the target page is reloaded once (fast) before extraction starts.
@@ -7420,7 +7427,15 @@ return t.length>=40?'TXT:'+t:'';
     }
 
     // ▶ / ◀ : go to next/prev chapter and handle it. Screen mode is never changed.
-    private fun step(dir: String) {
+    private fun step(dir: String, internal: Boolean = false) {
+        val nowMs = System.currentTimeMillis()
+        if (!internal && dir == navStepDir && nowMs - navStepAt < 8_000L &&
+            (autoCopy || polling || nowMs - navStepAt < 1_500L)) {
+            toast("⏳ Loading the chapter…")
+            return
+        }
+        navStepDir = dir
+        navStepAt = nowMs
         // Capture the current chapter BEFORE invalidating navigation state.
         // wipeStale() intentionally clears lastChapter so no old chapter can
         // be committed by a late async callback.
@@ -7561,7 +7576,7 @@ return t.length>=40?'TXT:'+t:'';
             }
             lastChapter = base
             if (wtrLabSystem.matches(currentUrl)) {
-                step(dir)
+                step(dir, internal = true)
             } else {
                 navigate(base)
             }
@@ -7601,14 +7616,14 @@ return t.length>=40?'TXT:'+t:'';
                         loadAndWait(target, token, base)
                     } else {
                         Prefs.put(this, "navSig:$host:$dir", "")
-                        step(dir)
+                        step(dir, internal = true)
                     }
                 }
                 r.startsWith("clicked") -> followNavClick(currentUrl, base, token)
                 else -> {
                     // the learned control is not on this page any more: forget it, use the normal ways
                     Prefs.put(this, "navSig:$host:$dir", "")
-                    step(dir)
+                    step(dir, internal = true)
                 }
             }
         }
@@ -7662,11 +7677,29 @@ return t.length>=40?'TXT:'+t:'';
             if (age < 0 || age > 8_000 || cleanUrl(oldUrl) == cleanUrl(newUrl)) return@evaluateJavascript
             val host = navHost(newUrl)
             if (host.isEmpty() || host != navHost(oldUrl)) return@evaluateJavascript
-            val a = chapterNo(oldUrl) ?: return@evaluateJavascript
-            val b = chapterNo(newUrl) ?: return@evaluateJavascript
-            if (a == b || Math.abs(b - a) > 3.0) return@evaluateJavascript
-            val dir = if (b > a) "next" else "prev"
-            val sig = o.optJSONObject("sig")?.toString() ?: return@evaluateJavascript
+            val sigObj = o.optJSONObject("sig") ?: return@evaluateJavascript
+            val a = chapterNo(oldUrl)
+            val b = chapterNo(newUrl)
+            val dir = if (a != null && b != null) {
+                if (a == b || Math.abs(b - a) > 3.0) return@evaluateJavascript
+                if (b > a) "next" else "prev"
+            } else {
+                // JS/SPA readers (fanqie: /reader/<opaque id>) carry no chapter
+                // number in the address, so the number test above never learned
+                // their Next button. The tapped control's own label says which
+                // direction it was; same host + same path shape + that label
+                // is enough to learn it.
+                val oldSegs = try { Uri.parse(oldUrl).path.orEmpty().split('/').count { it.isNotEmpty() } } catch (_: Exception) { -1 }
+                val newSegs = try { Uri.parse(newUrl).path.orEmpty().split('/').count { it.isNotEmpty() } } catch (_: Exception) { -2 }
+                if (oldSegs != newSegs) return@evaluateJavascript
+                val label = sigObj.optString("text")
+                when {
+                    Regex("下一[章页節节话話回篇]|next chapter", RegexOption.IGNORE_CASE).containsMatchIn(label) -> "next"
+                    Regex("上一[章页節节话話回篇]|prev(ious)? chapter", RegexOption.IGNORE_CASE).containsMatchIn(label) -> "prev"
+                    else -> return@evaluateJavascript
+                }
+            }
+            val sig = sigObj.toString()
             val had = Prefs.get(this, "navSig:$host:$dir", "")
             Prefs.put(this, "navSig:$host:$dir", sig)
             novelWv.evaluateJavascript("try{localStorage.removeItem('__ns_lastclick')}catch(e){}", null)
@@ -7752,6 +7785,29 @@ return t.length>=40?'TXT:'+t:'';
                 } else {
                     hideNavLoading()
                 }
+                // Verify the click really moved. On JS/SPA readers the site's
+                // own button sometimes does nothing for a synthetic click (or
+                // the wrong element matched); if neither the address nor the
+                // chapter text changed after a few seconds, fall back to the
+                // adjacent URL the extractor already found, then to a URL
+                // guess, instead of leaving Next dead.
+                handler.postDelayed({
+                    if (token != navToken || !autoCopy) return@postDelayed
+                    if (cleanUrl(novelWv.url ?: "") != cleanUrl(base.url)) return@postDelayed
+                    extractNow { cur ->
+                        if (token != navToken || !autoCopy) return@extractNow
+                        if (cur != null && bodyHash(cur) != bodyHash(base)) return@extractNow
+                        val target = if (dir == "next") base.next else base.prev
+                        if (target != null && adjacentUrlIsSafe(base.url, target)) {
+                            wipeStale(clearNovelDom = true)
+                            navToken = token
+                            loadAndWait(target, token, base)
+                        } else {
+                            val g = Extractor.bump(base.url, if (dir == "next") 1 else -1)
+                            if (g != null) loadAndWait(g, token, base)
+                        }
+                    }
+                }, 4000L)
             }
         }
     }
@@ -7823,7 +7879,13 @@ return t.length>=40?'TXT:'+t:'';
                 polling = false
                 commit(ch, token)
             } else {
-                val maxAttempts = if (wtrSpa || qidianPage) 40 else 8
+                // Click-driven navigation on JS/SPA readers fetches the next
+                // chapter over the network before swapping it in; the old
+                // ~1.5s window declared failure while the chapter was still
+                // coming, and the user's next press then skipped a chapter.
+                // pendUrl is empty exactly on that click path, so give it the
+                // long window; direct URL loads keep the short one.
+                val maxAttempts = if (wtrSpa || qidianPage || pendUrl.isEmpty()) 40 else 8
                 if (n < maxAttempts) {
                     handler.postDelayed(
                         { pollExtract(n + 1, token, reloaded) },
@@ -7842,6 +7904,7 @@ return t.length>=40?'TXT:'+t:'';
     // let the page finish rendering, read it once more, then use the fuller version
     private fun commit(ch: Chapter, token: Int) {
         if (token != navToken) return
+        navStepAt = 0L
         hideNavLoading()
         pendingNavHash = null
         pendingNavUrl = ""

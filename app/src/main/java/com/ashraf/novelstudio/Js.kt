@@ -1249,6 +1249,11 @@ function __box(){
     // ---------------------------------------------------------------- click the site's own Next / Prev button
     private const val CLICK_BODY = """
 (function(){
+  // SPA readers (fanqie etc.) swap the chapter in place, fast. A second
+  // Next click while the first is still landing advances ANOTHER chapter
+  // (the 1 -> 3 -> 5 skip). Ignore repeats of the same direction briefly.
+  var dir0='__DIR__';
+  if(window.__nsNavClick&&window.__nsNavClick.dir===dir0&&Date.now()-window.__nsNavClick.at<1500)return 'clicked';
   var re=new RegExp('^('+'__ALTS__'+')$','i');
   var wre=new RegExp('__WORD__','i');
   var dir='__DIR__';
@@ -1265,7 +1270,7 @@ function __box(){
     for(var q=0;q<ds.length;q++){
       var de=ds[q],dr=de.getBoundingClientRect();
       if(dr.width>=3&&dr.height>=3&&!de.disabled&&de.getAttribute('aria-disabled')!=='true'){
-        try{de.click();return 'clicked';}catch(x){}
+        try{window.__nsNavClick={dir:dir,at:Date.now()};de.click();return 'clicked';}catch(x){}
       }
     }
   }
@@ -1290,7 +1295,7 @@ function __box(){
     if(s>bs){bs=s;best=e;}
   }
   if(!best) return 'none';
-  try{best.click();return 'clicked';}catch(x){return 'none';}
+  try{window.__nsNavClick={dir:dir,at:Date.now()};best.click();return 'clicked';}catch(x){return 'none';}
 })()
 """
 
@@ -1368,6 +1373,9 @@ function __box(){
       if(sc>bs){bs=sc;best=e;}
     }
     if(!best||bs<5)return 'none';
+    var ldir=/上一|prev/i.test(sig.text||'')?'prev':'next';
+    if(window.__nsNavClick&&window.__nsNavClick.dir===ldir&&Date.now()-window.__nsNavClick.at<1500)return 'clicked';
+    window.__nsNavClick={dir:ldir,at:Date.now()};
     var a=best.closest?best.closest('a[href]'):null;
     if(a&&a.href&&/^https?:/i.test(a.href))return 'href:'+a.href;
     var types=['pointerdown','mousedown','pointerup','mouseup','click'];
@@ -1928,7 +1936,10 @@ function __box(){
       if(t.length>14)continue;
       var u=(a.getAttribute('title')||'')+' '+(a.getAttribute('aria-label')||'');
       var sc=0;
-      if(P1.test(t)||P1.test(u))sc=3;else if(P2.test(t)||P2.test(u))sc=2;
+      // Novel543 splits one chapter into pages, so its page link wins there.
+      // Everywhere else the chapter link must beat a page link (catalog
+      // pagination also says next-page and must not hijack Next).
+      if(P1.test(t)||P1.test(u))sc=isN543?3:2;else if(P2.test(t)||P2.test(u))sc=isN543?2:3;
       if(!sc)continue;
       if(isN543&&!n543ok(h))continue;
       if(sc>bs){best=a;bs=sc;}
@@ -1938,7 +1949,20 @@ function __box(){
   function link(kind,sel){
     var e=null;
     if(isN543)e=byText(kind);          // never trust a fixed nth-child here
-    if(!e)e=pick(sel);
+    if(!e){
+      e=pick(sel);
+      if(e){
+        // A remembered selector can drift onto a different element when the
+        // page layout shifts (drawer/banner inserted) and then Next loads a
+        // wrong chapter. Only trust it while it still looks like the
+        // next/prev control itself.
+        var et=(e.innerText||e.textContent||'').replace(/\s+/g,'');
+        var em=(e.getAttribute('title')||'')+' '+(e.getAttribute('aria-label')||'')+' '+
+               (typeof e.className==='string'?e.className:'')+' '+(e.id||'')+' '+(e.getAttribute('rel')||'');
+        var P=kind==='next'?/下一[頁页章节節话話回篇]|next/i:/上一[頁页章节節话話回篇]|prev/i;
+        if(et.length>14||(!P.test(et)&&!P.test(em)))e=null;
+      }
+    }
     if(!e&&!isN543)e=byText(kind);
     if(!e){
       var q=kind==='next'

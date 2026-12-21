@@ -213,7 +213,16 @@ object Extractor {
         if (preferred.isNotBlank()) {
             try {
                 val remembered = doc.selectFirst(preferred)
-                if (remembered != null) {
+                // A remembered selector can drift onto a different element when
+                // the layout shifts; only trust it while it still looks like
+                // the next/prev control, never a chapter-list entry.
+                val looksRight = remembered != null && run {
+                    val t = remembered.text().trim()
+                    val meta = listOf(remembered.attr("aria-label"), remembered.attr("title"),
+                        remembered.id(), remembered.className(), remembered.attr("rel")).joinToString(" ")
+                    t.length <= 14 && (re.containsMatchIn(t) || re.containsMatchIn(meta))
+                }
+                if (remembered != null && looksRight) {
                     val h = remembered.absUrl("href")
                     if (h.isNotEmpty() && strip(h) != strip(url) && plausible(url, h)) return h to preferred
                 }
@@ -238,6 +247,13 @@ object Extractor {
             var s = 0
             if (txt.length <= 30 && re.containsMatchIn(txt)) s += 3
             if (re.containsMatchIn(meta)) s += 2
+            // A chapter link must beat a page link (catalog pagination also
+            // says next-page); split-chapter sites are handled by their own
+            // dedicated paths, not this generic scorer.
+            val chapterRe = if (kind == "next")
+                Regex("下一[章节節话話回篇]|next chapter", RegexOption.IGNORE_CASE)
+            else Regex("上一[章节節话話回篇]|prev(ious)? chapter", RegexOption.IGNORE_CASE)
+            if (s > 0 && chapterRe.containsMatchIn(txt)) s += 2
             if (s > bs) { bs = s; best = h }
         }
         if (best != null) {
