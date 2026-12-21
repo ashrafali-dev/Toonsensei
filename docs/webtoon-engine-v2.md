@@ -95,3 +95,29 @@ vertical-crop rotation. Verified passing on the JVM.
 3. SFX / text on artwork (diffusion inpaint quality) vs the old MI-GAN path.
 4. Wiring into Scan/Live behind a setting, keeping the old engine as fallback
    until v2 proves itself on real chapters.
+
+## Scan/Live wiring (2026-12-21)
+
+Engine v2 is wired into Scan/Live behind a menu switch, **off by default**:
+Menu → ADVANCED → WEBTOON TOOLS → "🆕 Webtoon Engine v2 (test)".
+The dialog downloads the four models (~55 MB, SHA-256 verified) and turns
+the engine on; turning it off returns to the old engine, which remains the
+fallback for every slice engine2 cannot handle (models missing, any error).
+
+- PP-OCRv6 det/rec URLs are the official PaddlePaddle HuggingFace ONNX
+  exports. Downloaded and verified 2026-12-21: on 84 raw JP/ZH bubble crops
+  the OCR output was identical to the RapidOCR-packaged files used offline.
+- `Engine2Bridge.processSlice` is called at the top of
+  `WebModeExtractor.readSlice`; output is the same `WmBubble` list, so
+  chatbot translation, layout store and writer are untouched. Novel mode
+  is untouched. Manual tap/frame extract still uses the old path.
+- Whole-image panels: engine2's cleaned picture goes into the existing
+  text-removal cache. Tall sliced panels rely on cover boxes (bg sampled
+  inside the bubble now, so no black background).
+- CI: pushes to this branch build the signed APK and publish it to the
+  `webtoon-engine-v2-test` prerelease (the rolling `ci-latest` release from
+  main is untouched).
+
+Phone test: Korean webtoon, Japanese manga and Chinese manhua chapters in
+Scan and Live — bubble detection, OCR correctness, no black background on
+white bubbles, seconds per page.

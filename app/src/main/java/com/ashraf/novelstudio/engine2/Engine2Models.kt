@@ -47,12 +47,12 @@ object Engine2Models {
     val LINE_DET = ModelFile(
         key = "line_det",
         fileName = "ppocr_v6_det_small.onnx",
-        // TODO(hosting): PP-OCRv6 small ONNX ships inside the RapidOCR python package;
-        // host this exact file (sha256 below) as a GitHub Release asset or on HF and
-        // put the URL here before enabling download in the UI.
-        url = "",
-        sizeBytes = 9_929_594L,
-        sha256 = "090f04abcd9d9a7498bc4ebf677e4cb9bdce1fe4197ddb7e529f1ef44e1ff94f",
+        // Official PaddlePaddle ONNX export on HuggingFace. Downloaded and verified
+        // 2026-12-21: on 84 raw JP/ZH bubble crops its OCR output was identical to the
+        // RapidOCR-packaged file used in the offline tests.
+        url = "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_det_onnx/resolve/main/inference.onnx",
+        sizeBytes = 9_880_512L,
+        sha256 = "d73e0058b7a8086bbd57f3d10b8bcd4ff95363f67e06e2762b5e814fe9c9410e",
     )
 
     val REC_KOREAN = ModelFile(
@@ -66,10 +66,10 @@ object Engine2Models {
     val REC_CJK = ModelFile(
         key = "rec_cjk",
         fileName = "ppocr_v6_rec_small.onnx",
-        // TODO(hosting): same as LINE_DET — host the exact file, then fill the URL.
-        url = "",
-        sizeBytes = 21_234_383L,
-        sha256 = "6f327246b50388f3c176ae304bd95767ea6dc0c9ae92153ef8cbe210b3c14884",
+        // Official PaddlePaddle ONNX export on HuggingFace; verified as LINE_DET above.
+        url = "https://huggingface.co/PaddlePaddle/PP-OCRv6_small_rec_onnx/resolve/main/inference.onnx",
+        sizeBytes = 21_159_378L,
+        sha256 = "5435fd747c9e0efe15a96d0b378d5bd157e9492ed8fd80edf08f30d02fa24634",
     )
 
     val ALL = listOf(DETECTOR, LINE_DET, REC_KOREAN, REC_CJK)

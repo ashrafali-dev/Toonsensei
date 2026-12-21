@@ -10119,7 +10119,7 @@ Do not invent text. Keep each translation short enough to fit a speech bubble.
             "🧠 What the App Learned About This Site",
             "🔬 OCR Log — copy everything",
             "🧹 Clear OCR Log (then reproduce the problem)",
-            menuDetectorLabel(), menuRealtimeAutoOcrLabel()
+            menuDetectorLabel(), menuRealtimeAutoOcrLabel(), menuEngine2Label()
         )
         // Rows that are not offered here. Their underlying features and code remain unchanged.
         val hidden = setOf(2, 6, 8, 10, 11, 13, 17, 18, 25)
@@ -10128,7 +10128,7 @@ Do not invent text. Keep each translation short enough to fit a speech bubble.
             7 to Ic.RELOAD, 9 to Ic.MOON, 12 to Ic.SPARK, 14 to Ic.BOLT, 15 to Ic.SHIELD,
             16 to Ic.RELOAD, 19 to Ic.BOOK, 20 to Ic.TEXT, 21 to Ic.SLIDERS, 23 to Ic.TEXT, 24 to Ic.LOCK,
             27 to Ic.SHIELD, 28 to Ic.TEXT, 29 to Ic.SLIDERS, 30 to Ic.BOLT, 31 to Ic.GLOBE, 32 to Ic.SPARK, 33 to Ic.SPARK, 34 to Ic.BOLT, 35 to Ic.SPARK, 36 to Ic.TEXT, 37 to Ic.TEXT, 38 to Ic.TEXT,
-            39 to Ic.RELOAD, 40 to Ic.CLOCK, 41 to Ic.CLOCK, 22 to Ic.SEARCH, 42 to Ic.SEARCH, 43 to Ic.BOLT, 44 to Ic.CLOCK, 45 to Ic.SEARCH, 46 to Ic.SPARK, 47 to Ic.SPARK, 48 to Ic.BOLT, 49 to Ic.RELOAD, 50 to Ic.SEARCH, 51 to Ic.SPARK, 52 to Ic.SEARCH, 53 to Ic.SLIDERS, 54 to Ic.SPARK, 55 to Ic.BOLT, 56 to Ic.SHARE, 57 to Ic.SEARCH, 58 to Ic.SEARCH, 59 to Ic.RELOAD, 60 to Ic.SEARCH, 61 to Ic.BOLT
+            39 to Ic.RELOAD, 40 to Ic.CLOCK, 41 to Ic.CLOCK, 22 to Ic.SEARCH, 42 to Ic.SEARCH, 43 to Ic.BOLT, 44 to Ic.CLOCK, 45 to Ic.SEARCH, 46 to Ic.SPARK, 47 to Ic.SPARK, 48 to Ic.BOLT, 49 to Ic.RELOAD, 50 to Ic.SEARCH, 51 to Ic.SPARK, 52 to Ic.SEARCH, 53 to Ic.SLIDERS, 54 to Ic.SPARK, 55 to Ic.BOLT, 56 to Ic.SHARE, 57 to Ic.SEARCH, 58 to Ic.SEARCH, 59 to Ic.RELOAD, 60 to Ic.SEARCH, 61 to Ic.BOLT, 62 to Ic.SPARK
         )
         // Everyday rows stay open; everything technical lives behind one ADVANCED fold.
         val daily = listOf(
@@ -10141,7 +10141,7 @@ Do not invent text. Keep each translation short enough to fit a speech bubble.
         )
         val advanced = listOf(
             "TRANSLATION" to listOf(47, 12, 19, 14, 26, 30, 39, 40, 44, 46),
-            "WEBTOON TOOLS" to listOf(31, 32, 36, 34, 38, 41, 43, 48, 49, 51, 61),
+            "WEBTOON TOOLS" to listOf(62, 31, 32, 36, 34, 38, 41, 43, 48, 49, 51, 61),
             "BROWSER" to listOf(15, 16, 21, 24, 29, 35),
             "DIAGNOSTICS" to listOf(22, 27, 28, 42, 45, 52)
         )
@@ -10287,6 +10287,7 @@ Do not invent text. Keep each translation short enough to fit a speech bubble.
                           else "🔄 Auto new chat OFF — stay in the current chat")
                 }
                 53 -> { dlg.dismiss(); ocrModelsDialog() }
+                62 -> { dlg.dismiss(); engine2Dialog() }
                 51 -> {
                     val on = !Prefs.bool(this, "ocrRescan", true)
                     Prefs.putBool(this, "ocrRescan", on)
@@ -11021,6 +11022,46 @@ ${rows.take(220).joinToString("\n")}
         } else {
             b.setNegativeButton("Close", null)
         }
+        b.show()
+    }
+
+    private fun menuEngine2Label(): String =
+        (if (Engine2Bridge.enabled(this)) "✅" else "⬜") + " 🆕 Webtoon Engine v2 (test)"
+
+    /** Engine v2 switch + model download. Old engine stays the fallback. */
+    private fun engine2Dialog() {
+        val on = Engine2Bridge.enabled(this)
+        val ready = Engine2Bridge.allModelsReady(this)
+        val b = AlertDialog.Builder(this)
+            .setTitle("🆕 Webtoon Engine v2 (test)")
+            .setMessage(
+                "New bubble detector + PP-OCR engine for Scan/Live. " +
+                    "Translation still goes through your chatbot website.\n\n" +
+                    "State: " + (if (on) "ON" else "OFF (old engine)") + "\n" +
+                    "Models: " + Engine2Bridge.statusLine(this) +
+                    (if (ready) "" else "\nDownload is about 55 MB total (all languages).")
+            )
+        if (!ready && !Engine2Bridge.isDownloading()) {
+            b.setPositiveButton("Download models (≈55 MB)") { _, _ ->
+                toast("⬇️ Engine v2 models downloading…")
+                Engine2Bridge.downloadAll(this, { msg -> runOnUiThread { toast(msg) } }, { err ->
+                    runOnUiThread {
+                        if (err == null) {
+                            Engine2Bridge.setEnabled(this, true)
+                            toast("✅ Engine v2 models ready — engine ON. Open a webtoon chapter and Scan/Live.")
+                        } else {
+                            toast("❌ Engine v2: $err")
+                        }
+                    }
+                })
+            }
+        } else if (ready) {
+            b.setPositiveButton(if (on) "Turn OFF (old engine)" else "Turn ON") { _, _ ->
+                Engine2Bridge.setEnabled(this, !on)
+                toast(if (!on) "🆕 Engine v2 ON — next Scan/Live uses it" else "Engine v2 OFF — old engine")
+            }
+        }
+        b.setNegativeButton("Close", null)
         b.show()
     }
 

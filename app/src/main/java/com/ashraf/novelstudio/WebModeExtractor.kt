@@ -2096,7 +2096,7 @@ internal class WebModeExtractor(
                 } == true
                 // Menu OFF disables the legacy pixel/AI cleaner, not the model's segmentation mask.
                 // The mask-only path is attempted only when the detector actually returned balloon masks.
-                if (cleanableSrc && (fullTextRemoverOn || hasBalloonMasks)) {
+                if (cleanableSrc && !Engine2Bridge.enabled(wv.context) && (fullTextRemoverOn || hasBalloonMasks)) {
                     try {
                         // Real-time / visible reads (fastMode) must be quick and must never start the heavy AI painter.
                         val tClean = SystemClock.elapsedRealtime()
@@ -2252,6 +2252,13 @@ internal class WebModeExtractor(
             detectorReturned: BooleanArray? = null
         ) {
             val tSlice = android.os.SystemClock.elapsedRealtime()
+            // Webtoon Engine v2 (menu switch, off by default): detector crops the
+            // writing, PP-OCR reads the crop, cleaning samples inside the bubble.
+            // On any failure it appends nothing and the old engine below runs.
+            if (Engine2Bridge.processSlice(
+                    wv.context, bmp, st.current, y0, sample, fullW, fullH, x0, src, texts, out
+                )
+            ) return
             val outBefore = out.size
             var groupMs = 0L
             var ocrMs = 0L
