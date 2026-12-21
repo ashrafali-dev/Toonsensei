@@ -4430,6 +4430,8 @@ return t.length>=40?'TXT:'+t:'';
         extensionsView.refresh()
         // Library new chapters are checked as the app opens and land in Updates.
         handler.postDelayed({ if (!isFinishing) extensionsView.autoCheckUpdates() }, 1200L)
+        // Background check keeps Updates badges fresh while the app is closed.
+        UpdateCheckJob.schedule(this)
         handleIntent(intent)
         NovelStudioAnalytics.track(
             this, "app_open",
@@ -4483,6 +4485,27 @@ return t.length>=40?'TXT:'+t:'';
         if (index !in chapters.indices) return
         if (extReaderLoading) { toast("⏳ Loading the chapter…"); return }
         val chapter = chapters[index]
+        // Downloaded chapters open offline, without touching the network.
+        val stored = ChapterDownloads.load(this, source.id, chapter.url)
+        if (stored != null) {
+            extReaderSource = source
+            extReaderBook = book
+            extReaderChapters = chapters
+            extReaderIndex = index
+            extReaderContent = stored
+            hideExtensions()
+            if (mode == Mode.CHAT) setMode(Mode.SPLIT)
+            setReadMode(if (book.kind == SourceKind.WEBTOON) ReadMode.SCAN else ReadMode.NOVEL)
+            renderExtReader()
+            SourceStore.libraryEntry(this, book)?.let { entry ->
+                entry.lastChapterUrl = chapter.url
+                entry.lastChapterTitle = chapter.title
+                entry.lastReadAt = System.currentTimeMillis()
+                entry.newCount = 0
+                SourceStore.upsertLibrary(this, entry)
+            }
+            return
+        }
         extReaderLoading = true
         toast("⏳ Loading ${chapter.title}…")
         SourceEngine.pages(this, source, chapter) { content, error ->
@@ -4505,6 +4528,7 @@ return t.length>=40?'TXT:'+t:'';
             SourceStore.libraryEntry(this, book)?.let { entry ->
                 entry.lastChapterUrl = chapter.url
                 entry.lastChapterTitle = chapter.title
+                entry.lastReadAt = System.currentTimeMillis()
                 if (entry.knownChapterCount < chapters.size) entry.knownChapterCount = chapters.size
                 entry.latestChapterTitle = chapters.last().title
                 entry.newCount = 0

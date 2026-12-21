@@ -4,6 +4,8 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- Persisted background library update check (JobScheduler). -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <!-- Hub: detect the installed Taihon and LNReader apps. -->
     <queries>
@@ -45,6 +47,10 @@
                 <data android:scheme="novelstudio" android:host="open" />
             </intent-filter>
         </activity>
+        <service
+            android:name=".UpdateCheckJob"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
         <activity
             android:name=".ReaderActivity"
             android:exported="false"

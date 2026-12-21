@@ -107,7 +107,8 @@ data class LibraryEntry(
     var knownChapterCount: Int = 0,
     var latestChapterTitle: String = "",
     var newCount: Int = 0,
-    var lastCheckedAt: Long = 0L
+    var lastCheckedAt: Long = 0L,
+    var lastReadAt: Long = 0L
 ) {
     fun key(): String = "$sourceId|$url"
     fun toBook(): SourceBook = SourceBook(sourceId, kind, title, url, cover, author)
@@ -117,6 +118,7 @@ data class LibraryEntry(
         put("lastChapterUrl", lastChapterUrl); put("lastChapterTitle", lastChapterTitle)
         put("knownChapterCount", knownChapterCount); put("latestChapterTitle", latestChapterTitle)
         put("newCount", newCount); put("lastCheckedAt", lastCheckedAt)
+        put("lastReadAt", lastReadAt)
     }
 
     companion object {
@@ -132,7 +134,8 @@ data class LibraryEntry(
                 lastChapterTitle = o.optString("lastChapterTitle"),
                 knownChapterCount = o.optInt("knownChapterCount"),
                 latestChapterTitle = o.optString("latestChapterTitle"),
-                newCount = o.optInt("newCount"), lastCheckedAt = o.optLong("lastCheckedAt")
+                newCount = o.optInt("newCount"), lastCheckedAt = o.optLong("lastCheckedAt"),
+                lastReadAt = o.optLong("lastReadAt")
             )
         }
     }
@@ -637,7 +640,12 @@ ${job.script}
             ui.post { job.done(null, "That site is protected and cannot be a source") }
             return
         }
-        ensureWebView(ctx)
+        try {
+            ensureWebView(ctx)
+        } catch (e: Exception) {
+            ui.post { job.done(null, "The source engine could not start") }
+            return
+        }
         queue.addLast(job)
         next()
     }
