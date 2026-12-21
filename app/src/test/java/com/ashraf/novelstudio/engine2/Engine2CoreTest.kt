@@ -107,7 +107,12 @@ class Engine2CoreTest {
     @Test
     fun verticalJapaneseCropRotates() {
         assertTrue(Engine2Core.shouldRotateForOcr(BoxF(0f, 0f, 60f, 300f), "ja"))
+        // Multi-column Japanese bubble: only slightly taller than wide, still vertical.
+        assertTrue(Engine2Core.shouldRotateForOcr(BoxF(0f, 0f, 270f, 360f), "ja"))
         assertFalse(Engine2Core.shouldRotateForOcr(BoxF(0f, 0f, 300f, 60f), "ja"))
+        // Chinese manhua is horizontal unless clearly vertical.
+        assertFalse(Engine2Core.shouldRotateForOcr(BoxF(0f, 0f, 270f, 360f), "zh"))
+        assertTrue(Engine2Core.shouldRotateForOcr(BoxF(0f, 0f, 60f, 300f), "zh"))
         assertFalse(Engine2Core.shouldRotateForOcr(BoxF(0f, 0f, 60f, 300f), "ko"))
     }
 }

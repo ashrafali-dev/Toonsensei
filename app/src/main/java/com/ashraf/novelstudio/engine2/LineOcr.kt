@@ -16,11 +16,12 @@ import kotlin.math.min
  * PP-OCR recognizer chosen by language:
  *  - ko      -> PP-OCRv5 korean mobile rec (measured ~98% char accuracy on real
  *               Korean webtoon bubble crops; PP-OCRv6 has no Korean)
- *  - ja/zh/en-> PP-OCRv6 rec small (English measured perfect on test crops;
- *               Japanese/Chinese per vendor numbers, to verify on device)
+ *  - ja/zh/en-> PP-OCRv6 rec small (measured on raw JP/ZH pages 2026-12-21;
+ *               see docs/webtoon-engine-v2.md)
  *
- * Vertical Japanese/Chinese columns are rotated 90 degrees before line
- * detection so lines become horizontal for the recognizer.
+ * Vertical Japanese/Chinese columns are rotated 90 degrees counter-clockwise
+ * before line detection so lines become horizontal for the recognizer
+ * (direction measured on raw Japanese pages: clockwise reads as garbage).
  */
 class LineOcr(context: Context) {
 
@@ -61,7 +62,7 @@ class LineOcr(context: Context) {
                 BoxF(0f, 0f, crop.width.toFloat(), crop.height.toFloat()), lang
             )
         ) {
-            val m = Matrix().apply { postRotate(90f) }
+            val m = Matrix().apply { postRotate(-90f) } // counter-clockwise: vertical columns read top-to-bottom
             crop = Bitmap.createBitmap(crop, 0, 0, crop.width, crop.height, m, true)
         }
         val lines = detectLines(crop)

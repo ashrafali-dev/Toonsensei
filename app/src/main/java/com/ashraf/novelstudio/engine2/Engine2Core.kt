@@ -212,7 +212,18 @@ object Engine2Core {
         return sb.toString()
     }
 
-    /** Vertical Japanese columns: a tall narrow crop should be rotated before OCR. */
-    fun shouldRotateForOcr(box: BoxF, lang: String): Boolean =
-        (lang == "ja" || lang == "zh") && box.h > box.w * 1.4f
+    /**
+     * Vertical text columns must be rotated counter-clockwise before OCR
+     * (measured on raw Japanese pages 2026-12-21: clockwise rotation gave
+     * garbage, counter-clockwise read correctly). Japanese dialogue is
+     * vertical even in multi-column bubbles whose box is only slightly
+     * taller than wide, so for "ja" rotate unless the crop is clearly
+     * horizontal. Chinese manhua text is usually horizontal; rotate only
+     * clearly vertical crops.
+     */
+    fun shouldRotateForOcr(box: BoxF, lang: String): Boolean = when (lang) {
+        "ja" -> box.w <= box.h * 1.5f
+        "zh" -> box.h > box.w * 1.4f
+        else -> false
+    }
 }

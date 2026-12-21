@@ -43,8 +43,8 @@ their URLs. The detector and Korean recognizer already have public URLs.
 ## Evidence (dev machine, real pages; phone numbers still to measure)
 
 Test pages: Japanese manga (B/W), Korean webtoon strips (colour, raw Hangul
-from Naver), Chinese manhua (colour). English-translated editions for JP/ZH
-pages; Korean strips are raw.
+from Naver), Chinese manhua (colour). First pass used English-translated
+JP/ZH editions; retested 2026-12-21 on raw pages (below).
 
 - Detector: bubbles and text boxes found on nearly every test page at
   0.35 threshold, tight boxes, 0.3–1.4 s/page on a 4-core x86 CPU including
@@ -58,8 +58,21 @@ pages; Korean strips are raw.
   recognizer was worse than PP-OCR Korean and its weights carry a modified
   OpenRAIL-M licence. Not chosen.
 - English OCR: PP-OCRv6 rec small read all English test crops perfectly.
-  Japanese/Chinese accuracy is vendor-claimed (JP 88.2% in-house) and still
-  needs on-device verification with raw pages.
+- Raw JP/ZH retest (2026-12-21): 7 raw Japanese pages (6 GANMA! free-chapter
+  pages, vertical text, 1975px wide + 1 Manga109-era double-page spread) and
+  6 raw Chinese pages (5 Dongman colour strips + 1 Tencent page). Detector
+  found all 45 dialogue regions on the GANMA! pages and all 23 dialogue/
+  narration regions on the Chinese pages; misses were SFX and background
+  signage. OCR character accuracy, hand-checked against the pages
+  (spaces/punctuation excluded, edit distance): Japanese 89.4%
+  (56 regions, 537 chars, 57 errors; typical errors small kana read as
+  large, 入→人, furigana merged into the line), Chinese 98.5%
+  (23 regions, 206 chars, 3 errors).
+- Two bugs found by the raw test and fixed in this branch: vertical crops
+  were rotated clockwise (OCR garbage) instead of counter-clockwise, and
+  the rotate threshold (h > 1.4*w) skipped multi-column Japanese bubbles.
+  Now Japanese rotates unless clearly horizontal (w <= 1.5*h); Chinese
+  keeps the vertical-only rule.
 - Cleaning: solid bubbles cleaned by mode-colour fill restricted to the
   stroke mask; white bubbles stayed white in every proof image. The old
   black-background bug came from sampling colour outside the bubble
@@ -78,7 +91,7 @@ vertical-crop rotation. Verified passing on the JVM.
 ## Still to verify on the phone
 
 1. Detector + OCR speed and RAM on the armv7 medium phone (per page/strip).
-2. Japanese raw pages (vertical text rotation path) and Chinese raw pages.
+2. Japanese vertical-text path on a real chapter on the phone.
 3. SFX / text on artwork (diffusion inpaint quality) vs the old MI-GAN path.
 4. Wiring into Scan/Live behind a setting, keeping the old engine as fallback
    until v2 proves itself on real chapters.
