@@ -94,6 +94,8 @@ class ExtensionsView(private val ctx: Context) : FrameLayout(ctx) {
     private var latestFirst = true
     private var searchToken = 0
     private var checkingUpdates = false
+    private var detailDownloaded: Set<String> = emptySet()
+    private var downloading = false
     private var autoCheckDone = false
 
     private val content = LinearLayout(ctx)
@@ -444,7 +446,43 @@ class ExtensionsView(private val ctx: Context) : FrameLayout(ctx) {
         if (section != Section.SEARCH) scroll.scrollTo(0, 0)
     }
 
+    private fun continueReadingBlock() {
+        val recent = SourceStore.library(ctx)
+            .filter { it.kind == kind && it.lastReadAt > 0 && it.lastChapterUrl.isNotBlank() }
+            .sortedByDescending { it.lastReadAt }
+            .take(5)
+        if (recent.isEmpty()) return
+        content.addView(label("CONTINUE READING"))
+        recent.forEach { e ->
+            val row = bookRow(e.toBook(), "Continue: ${e.lastChapterTitle}")
+            row.setOnClickListener { continueBook(e) }
+            content.addView(row, LinearLayout.LayoutParams(mp, wc))
+        }
+    }
+
+    private fun continueBook(entry: LibraryEntry) {
+        val source = SourceStore.byId(ctx, entry.sourceId)
+        if (source == null) {
+            toast("This book's extension is not installed")
+            return
+        }
+        toast("⏳ Loading chapters…")
+        SourceEngine.chapters(ctx, source, entry.toBook()) { chapters, error ->
+            val idx = chapters.indexOfFirst { it.url == entry.lastChapterUrl }
+            if (error == null && idx >= 0) {
+                onOpenChapter(source, entry.toBook(), chapters, idx)
+            } else if (ChapterDownloads.isDownloaded(ctx, entry.sourceId, entry.lastChapterUrl)) {
+                // Offline: open the stored chapter on its own.
+                val single = listOf(SourceChapter(entry.lastChapterTitle, entry.lastChapterUrl))
+                onOpenChapter(source, entry.toBook(), single, 0)
+            } else {
+                toast("❌ ${error ?: "Could not load the chapter list"}")
+            }
+        }
+    }
+
     private fun renderUpdates() {
+        continueReadingBlock()
         val entries = SourceStore.library(ctx)
             .filter { it.kind == kind }
             .sortedByDescending { it.lastCheckedAt }
@@ -497,6 +535,7 @@ class ExtensionsView(private val ctx: Context) : FrameLayout(ctx) {
     }
 
     private fun renderLibrary() {
+        continueReadingBlock()
         val entries = SourceStore.library(ctx).filter { it.kind == kind }
         if (entries.isEmpty()) {
             content.addView(emptyText(
@@ -524,6 +563,20 @@ class ExtensionsView(private val ctx: Context) : FrameLayout(ctx) {
             content.addView(emptyText("No ${if (kind == SourceKind.NOVEL) "novel" else "webtoon"} extensions installed."))
         }
         sources.forEach { source -> content.addView(sourceRow(source), LinearLayout.LayoutParams(mp, wc)) }
+
+        // The extension store: ready-made sources bundled with the app, so
+        // the list is visible offline. Installing copies the script into
+        // the installed list above, where it can be switched on/off or
+        // deleted like any other extension.
+        val installedIds = SourceStore.all(ctx).map { it.id }.toSet()
+        val available = SourceCatalog.entries(kind).filter { it.id !in installedIds }
+        content.addView(label("AVAILABLE"))
+        if (available.isEmpty()) {
+            content.addView(emptyText("Every available ${if (kind == SourceKind.NOVEL) "novel" else "webtoon"} extension is already installed."))
+        }
+        available.forEach { entry ->
+            content.addView(catalogRow(entry), LinearLayout.LayoutParams(mp, wc))
+        }
 
         val addBtn = TextView(ctx).apply {
             text = "Add extension (paste script)"
@@ -559,6 +612,78 @@ class ExtensionsView(private val ctx: Context) : FrameLayout(ctx) {
                 "Scripts only run on their own site, never on chatbot or login pages."
         ))
 
+        content.addView(label("LIBRARY"))
+        val bgRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(ctx.dpi(16), ctx.dpi(10), ctx.dpi(16), ctx.dpi(10))
+            addView(LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(TextView(ctx).apply {
+                    text = "Background update check"
+                    textSize = 15f
+                    typeface = medium
+                    setTextColor(UiTheme.text)
+                })
+                addView(TextView(ctx).apply {
+                    text = "Check the library for new chapters about every 12 hours, even when the app is closed"
+                    textSize = 12f
+                    setTextColor(UiTheme.faint)
+                    setPadding(0, ctx.dpi(2), 0, 0)
+                })
+            }, LinearLayout.LayoutParams(0, wc, 1f))
+            val on = UpdateCheckJob.isEnabled(ctx)
+            addView(TextView(ctx).apply {
+                text = if (on) "ON" else "OFF"
+                textSize = 12f
+                typeface = bold
+                gravity = Gravity.CENTER
+                setTextColor(if (on) UiTheme.onAccent else UiTheme.faint)
+                setPadding(ctx.dpi(12), ctx.dpi(6), ctx.dpi(12), ctx.dpi(6))
+                background = if (on) Glass.accent(ctx, 15)
+                else Glass.solid(ctx, UiTheme.surface, 15, UiTheme.strokeSoft)
+                isClickable = true
+                setOnClickListener {
+                    UpdateCheckJob.setEnabled(ctx, !UpdateCheckJob.isEnabled(ctx))
+                    render()
+                }
+            }, LinearLayout.LayoutParams(wc, wc))
+        }
+        content.addView(bgRow, LinearLayout.LayoutParams(mp, wc))
+        val dlCount = ChapterDownloads.count(ctx)
+        if (dlCount > 0) {
+            val mb = ChapterDownloads.totalBytes(ctx) / (1024.0 * 1024.0)
+            val dlRow = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(ctx.dpi(16), ctx.dpi(10), ctx.dpi(16), ctx.dpi(10))
+                addView(TextView(ctx).apply {
+                    text = "Downloaded chapters: $dlCount (${"%.1f".format(mb)} MB)"
+                    textSize = 14f
+                    setTextColor(UiTheme.text)
+                }, LinearLayout.LayoutParams(0, wc, 1f))
+                addView(TextView(ctx).apply {
+                    text = "Delete all"
+                    textSize = 13f
+                    typeface = bold
+                    setTextColor(UiTheme.danger)
+                    isClickable = true
+                    setOnClickListener {
+                        AlertDialog.Builder(ctx)
+                            .setTitle("Delete all downloads?")
+                            .setMessage("Downloaded chapters will be removed from this phone. Your library stays.")
+                            .setPositiveButton("Delete") { _, _ ->
+                                ChapterDownloads.deleteAll(ctx)
+                                render()
+                            }
+                            .setNegativeButton("Cancel", null)
+                            .show()
+                    }
+                })
+            }
+            content.addView(dlRow, LinearLayout.LayoutParams(mp, wc))
+        }
+
         // The standalone reader apps the old home screen launched stay reachable.
         content.addView(label("OTHER READERS"))
         listOf(Hub.Part.WEBTOON, Hub.Part.NOVEL).forEach { part ->
@@ -587,6 +712,87 @@ class ExtensionsView(private val ctx: Context) : FrameLayout(ctx) {
                 }
             }
             content.addView(row, LinearLayout.LayoutParams(mp, wc))
+        }
+    }
+
+    private fun catalogRow(entry: SourceCatalog.Entry): View {
+        val host = try { Uri.parse(entry.baseUrl).host?.removePrefix("www.") ?: entry.baseUrl }
+        catch (_: Exception) { entry.baseUrl }
+        val title = TextView(ctx).apply {
+            text = entry.name
+            textSize = 15f
+            typeface = medium
+            setTextColor(UiTheme.text)
+        }
+        val sub = TextView(ctx).apply {
+            text = "$host · ${entry.lang.uppercase()} · ${if (entry.kind == SourceKind.NOVEL) "Novel" else "Webtoon"}" +
+                if (entry.verified) "" else " · not yet phone-verified"
+            textSize = 12f
+            setTextColor(UiTheme.faint)
+            setPadding(0, ctx.dpi(2), 0, 0)
+        }
+        val texts = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(title)
+            addView(sub)
+            if (entry.note.isNotBlank()) {
+                addView(TextView(ctx).apply {
+                    text = entry.note
+                    textSize = 12f
+                    setTextColor(UiTheme.dim)
+                    setPadding(0, ctx.dpi(2), 0, 0)
+                })
+            }
+        }
+        val install = TextView(ctx).apply {
+            text = "Install"
+            textSize = 13f
+            typeface = bold
+            gravity = Gravity.CENTER
+            setTextColor(UiTheme.onAccent)
+            setPadding(ctx.dpi(14), ctx.dpi(7), ctx.dpi(14), ctx.dpi(7))
+            background = Glass.accent(ctx, 15)
+            isClickable = true
+            setOnClickListener {
+                SourceStore.addUserSource(ctx, entry.toSourceDef())
+                toast("${entry.name} installed")
+                render()
+            }
+        }
+        val iconFrame = FrameLayout(ctx)
+        iconFrame.background = GradientDrawable().apply {
+            setColor(UiTheme.surfaceHigh)
+            cornerRadius = ctx.dpf(10)
+        }
+        val iconLetter = TextView(ctx).apply {
+            text = entry.name.take(1).uppercase()
+            textSize = 16f
+            typeface = bold
+            setTextColor(UiTheme.accent)
+            gravity = Gravity.CENTER
+        }
+        val iconImg = ImageView(ctx).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            visibility = View.GONE
+            val pad = ctx.dpi(7)
+            setPadding(pad, pad, pad, pad)
+        }
+        iconFrame.addView(iconLetter, FrameLayout.LayoutParams(mp, mp))
+        iconFrame.addView(iconImg, FrameLayout.LayoutParams(mp, mp))
+        Favicons.load(ctx, host) { bmp ->
+            if (bmp != null) {
+                iconImg.setImageBitmap(bmp)
+                iconImg.visibility = View.VISIBLE
+                iconLetter.visibility = View.GONE
+            }
+        }
+        return LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(ctx.dpi(16), ctx.dpi(10), ctx.dpi(16), ctx.dpi(10))
+            addView(iconFrame, LinearLayout.LayoutParams(ctx.dpi(40), ctx.dpi(40)).also { it.marginEnd = ctx.dpi(12) })
+            addView(texts, LinearLayout.LayoutParams(0, wc, 1f))
+            addView(install, LinearLayout.LayoutParams(wc, wc))
         }
     }
 
@@ -755,6 +961,7 @@ class ExtensionsView(private val ctx: Context) : FrameLayout(ctx) {
             if (detailBook?.url != book.url || section != Section.DETAIL) return@chapters
             detailLoading = false
             detailChapters = chapters
+            detailDownloaded = ChapterDownloads.downloadedChapterUrls(ctx, book.sourceId, book.url)
             detailError = error ?: if (chapters.isEmpty()) "No chapters were found for this book." else ""
             // Opening the book counts as seeing the new chapters.
             SourceStore.libraryEntry(ctx, book)?.let { entry ->
@@ -882,6 +1089,22 @@ class ExtensionsView(private val ctx: Context) : FrameLayout(ctx) {
             actions.addView(continueBtn, LinearLayout.LayoutParams(0, wc, 1f).also { it.marginStart = ctx.dpi(10) })
         }
         content.addView(actions, LinearLayout.LayoutParams(mp, wc))
+        if (detailChapters.isNotEmpty()) {
+            val dlBtn = TextView(ctx).apply {
+                text = if (downloading) "Downloading…" else "Download next 10 chapters"
+                textSize = 14f
+                typeface = bold
+                gravity = Gravity.CENTER
+                setTextColor(UiTheme.text)
+                setPadding(ctx.dpi(12), ctx.dpi(11), ctx.dpi(12), ctx.dpi(11))
+                background = Glass.solid(ctx, UiTheme.surface, 20, UiTheme.strokeSoft)
+                isClickable = !downloading
+                setOnClickListener { downloadNextTen(book) }
+            }
+            content.addView(dlBtn, LinearLayout.LayoutParams(mp, wc).also {
+                it.setMargins(ctx.dpi(14), ctx.dpi(6), ctx.dpi(14), ctx.dpi(2))
+            })
+        }
 
         when {
             detailLoading -> content.addView(emptyText("Loading chapters from ${sourceName(book.sourceId)}…"))
@@ -932,8 +1155,35 @@ class ExtensionsView(private val ctx: Context) : FrameLayout(ctx) {
                                 textSize = 11f
                                 typeface = bold
                                 setTextColor(UiTheme.accent)
+                                setPadding(0, 0, ctx.dpi(10), 0)
                             })
                         }
+                        val isDownloaded = chapter.url in detailDownloaded
+                        addView(TextView(ctx).apply {
+                            text = if (isDownloaded) "Saved ✓" else "Download"
+                            textSize = 12f
+                            typeface = bold
+                            setTextColor(if (isDownloaded) UiTheme.accent else UiTheme.dim)
+                            setPadding(ctx.dpi(8), ctx.dpi(6), 0, ctx.dpi(6))
+                            isClickable = true
+                            setOnClickListener {
+                                if (isDownloaded) {
+                                    AlertDialog.Builder(ctx)
+                                        .setTitle("Delete download?")
+                                        .setMessage("“${chapter.title}” will be removed from this phone.")
+                                        .setPositiveButton("Delete") { _, _ ->
+                                            ChapterDownloads.delete(ctx, book.sourceId, chapter.url)
+                                            detailDownloaded = ChapterDownloads
+                                                .downloadedChapterUrls(ctx, book.sourceId, book.url)
+                                            render()
+                                        }
+                                        .setNegativeButton("Cancel", null)
+                                        .show()
+                                } else {
+                                    downloadChapters(book, listOf(chapter))
+                                }
+                            }
+                        })
                         setOnClickListener { openChapter(book, i) }
                     }
                     content.addView(row, LinearLayout.LayoutParams(mp, wc))
@@ -941,6 +1191,54 @@ class ExtensionsView(private val ctx: Context) : FrameLayout(ctx) {
             }
         }
         content.addView(View(ctx), LinearLayout.LayoutParams(1, ctx.dpi(16)))
+    }
+
+    private fun downloadNextTen(book: SourceBook) {
+        val entry = SourceStore.libraryEntry(ctx, book)
+        val startIdx = if (entry != null && entry.lastChapterUrl.isNotBlank())
+            detailChapters.indexOfFirst { it.url == entry.lastChapterUrl } else -1
+        val from = if (startIdx >= 0) startIdx else 0
+        val run = detailChapters.drop(from)
+            .filter { it.url !in detailDownloaded }
+            .take(10)
+        if (run.isEmpty()) {
+            toast("Nothing to download here")
+            return
+        }
+        downloadChapters(book, run)
+    }
+
+    private fun downloadChapters(book: SourceBook, chapters: List<SourceChapter>) {
+        val source = SourceStore.byId(ctx, book.sourceId)
+        if (source == null) {
+            toast("This book's extension is not installed")
+            return
+        }
+        if (downloading) {
+            toast("⏳ A download is already running")
+            return
+        }
+        downloading = true
+        render()
+        toast("Downloading ${chapters.size} chapter(s)…")
+        ChapterDownloads.downloadRun(ctx, source, book, chapters,
+            progress = { doneCount, total ->
+                if (section == Section.DETAIL && detailBook?.url == book.url) {
+                    detailDownloaded = ChapterDownloads
+                        .downloadedChapterUrls(ctx, book.sourceId, book.url)
+                    if (doneCount == total) render()
+                }
+            },
+            done = { ok, failed ->
+                downloading = false
+                detailDownloaded = ChapterDownloads
+                    .downloadedChapterUrls(ctx, book.sourceId, book.url)
+                toast(
+                    if (failed == 0) "Downloaded $ok chapter(s). They open offline."
+                    else "Downloaded $ok, failed $failed"
+                )
+                if (section == Section.DETAIL) render()
+            })
     }
 
     private fun openChapter(book: SourceBook, index: Int) {
