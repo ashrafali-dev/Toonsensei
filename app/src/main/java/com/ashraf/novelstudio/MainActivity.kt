@@ -2971,7 +2971,15 @@ return t.length>=40?'TXT:'+t:'';
     private lateinit var modeChipText: TextView
     private lateinit var modeChipDot: View
     private lateinit var modeCapsule: ModeCapsule
-    private lateinit var homeView: HomeView
+    private lateinit var extensionsView: ExtensionsView
+    // Extension reader state: non-null while a chapter opened from Extensions
+    // is on screen. The dock back/next buttons step through this chapter list.
+    private var extReaderSource: SourceDef? = null
+    private var extReaderBook: SourceBook? = null
+    private var extReaderChapters: List<SourceChapter> = emptyList()
+    private var extReaderIndex: Int = -1
+    private var extReaderContent: ExtContent? = null
+    private var extReaderLoading = false
     private lateinit var tourOverlay: TourOverlay
     private var menuBtnView: View? = null
     private lateinit var modeOverlay: ModeSwitchOverlay
@@ -4382,17 +4390,19 @@ return t.length>=40?'TXT:'+t:'';
         floatBoltHost = FrameLayout(this).apply { visibility = View.GONE }
         modeOverlay = ModeSwitchOverlay(this)
         tourOverlay = TourOverlay(this)
-        homeView = HomeView(this).apply {
-            background = appBackground()
-            onOpen = { u -> go(u) }
-            onSearch = { q -> go(q) }
+        // Extensions is the landing screen (Updates / Library first); Workspace
+        // is the browser screen underneath, dock and all, exactly as before.
+        extensionsView = ExtensionsView(this).apply {
+            onWorkspace = { hideExtensions() }
             onMenu = { menu() }
-            onHub = { part -> Hub.open(this@MainActivity, part) }
+            onOpenChapter = { source, book, chapters, index ->
+                openExtChapter(source, book, chapters, index)
+            }
         }
         val root = FrameLayout(this).apply {
             background = appBackground()
             addView(main, FrameLayout.LayoutParams(MP, MP))
-            addView(homeView, FrameLayout.LayoutParams(MP, MP))
+            addView(extensionsView, FrameLayout.LayoutParams(MP, MP))
             addView(modeOverlay, FrameLayout.LayoutParams(dp(230), dp(230), Gravity.CENTER))
             addView(snackView, FrameLayout.LayoutParams(WC, WC, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).also { it.bottomMargin = dp(106) })
             addView(tourOverlay, FrameLayout.LayoutParams(MP, MP))
@@ -4417,7 +4427,9 @@ return t.length>=40?'TXT:'+t:'';
         botWebViews[currentBotKey] = chatWv
         chatWv.loadUrl(savedBot)
         Langs.applyRuntime(this)
-        refreshHome()
+        extensionsView.refresh()
+        // Library new chapters are checked as the app opens and land in Updates.
+        handler.postDelayed({ if (!isFinishing) extensionsView.autoCheckUpdates() }, 1200L)
         handleIntent(intent)
         NovelStudioAnalytics.track(
             this, "app_open",
@@ -4433,28 +4445,117 @@ return t.length>=40?'TXT:'+t:'';
         handler.postDelayed({ maybeAskCommunity() }, 12_000L)
     }
 
-    // ------------------------------------------------------------------ home screen
+    // ------------------------------------------------------------------ extensions / workspace
 
-    private fun homeVisible(): Boolean = ::homeView.isInitialized && homeView.visibility == View.VISIBLE
+    private fun extensionsVisible(): Boolean =
+        ::extensionsView.isInitialized && extensionsView.visibility == View.VISIBLE
 
-    private fun showHome() {
-        if (!::homeView.isInitialized) return
-        homeView.visibility = View.VISIBLE
-        refreshHome()
+    private fun showExtensions() {
+        if (!::extensionsView.isInitialized) return
+        extensionsView.visibility = View.VISIBLE
+        extensionsView.refresh()
         refreshPrefetchChip()
     }
 
-    /** Called from every place that opens a page, so the browser underneath becomes visible. */
-    private fun hideHome() {
-        if (!::homeView.isInitialized || homeView.visibility != View.VISIBLE) return
-        homeView.hideKeyboard()
-        homeView.visibility = View.GONE
+    /** Workspace: the browser screen underneath becomes visible, dock included. */
+    private fun hideExtensions() {
+        if (!::extensionsView.isInitialized || extensionsView.visibility != View.VISIBLE) return
+        extensionsView.hideKeyboard()
+        extensionsView.visibility = View.GONE
         refreshPrefetchChip()
         if (!Prefs.bool(this, "tourDone")) {
             handler.postDelayed({
-                if (!isFinishing && !homeVisible() && !Prefs.bool(this, "tourDone")) startTour(manual = false)
+                if (!isFinishing && !extensionsVisible() && !Prefs.bool(this, "tourDone")) startTour(manual = false)
             }, 1400L)
         }
+    }
+
+    // ------------------------------------------------------------------ extension reader
+
+    /**
+     * Open a chapter from Extensions in the reader pane. The dock stays on
+     * screen in its usual order; back/next step through the chapter list and
+     * Translate uses the existing chatbot engine on the clean reader page.
+     */
+    private fun openExtChapter(
+        source: SourceDef, book: SourceBook, chapters: List<SourceChapter>, index: Int
+    ) {
+        if (index !in chapters.indices) return
+        if (extReaderLoading) { toast("⏳ Loading the chapter…"); return }
+        val chapter = chapters[index]
+        extReaderLoading = true
+        toast("⏳ Loading ${chapter.title}…")
+        SourceEngine.pages(this, source, chapter) { content, error ->
+            extReaderLoading = false
+            if (content == null) {
+                toast("❌ ${error ?: "Chapter failed to load"}")
+                return@pages
+            }
+            extReaderSource = source
+            extReaderBook = book
+            extReaderChapters = chapters
+            extReaderIndex = index
+            extReaderContent = content
+            hideExtensions()
+            if (mode == Mode.CHAT) setMode(Mode.SPLIT)
+            // Novel chapters translate as text; webtoon chapters scan as images.
+            setReadMode(if (book.kind == SourceKind.WEBTOON) ReadMode.SCAN else ReadMode.NOVEL)
+            renderExtReader()
+            // Remember the reading position for Library / Continue.
+            SourceStore.libraryEntry(this, book)?.let { entry ->
+                entry.lastChapterUrl = chapter.url
+                entry.lastChapterTitle = chapter.title
+                if (entry.knownChapterCount < chapters.size) entry.knownChapterCount = chapters.size
+                entry.latestChapterTitle = chapters.last().title
+                entry.newCount = 0
+                SourceStore.upsertLibrary(this, entry)
+            }
+        }
+    }
+
+    private fun renderExtReader() {
+        val book = extReaderBook ?: return
+        val content = extReaderContent ?: return
+        val chapter = extReaderChapters.getOrNull(extReaderIndex) ?: return
+        val pageMode = extReaderPageMode()
+        val html = ExtReader.buildHtml(book, chapter, content, pageMode)
+        // historyUrl is the real chapter address, so the address bar, history
+        // and site-keyed extraction all see the chapter, not a local page.
+        novelWv.loadDataWithBaseURL(chapter.url, html, "text/html", "UTF-8", chapter.url)
+        urlBar.setText(chapter.url)
+    }
+
+    private fun extReaderPageMode(): ExtReader.PageMode =
+        when (Prefs.get(this, "extReaderPageMode", "LONG")) {
+            "PAGES_RTL" -> ExtReader.PageMode.PAGES_RTL
+            "PAGES_LTR" -> ExtReader.PageMode.PAGES_LTR
+            else -> ExtReader.PageMode.LONG
+        }
+
+    private fun menuExtReaderLabel(): String =
+        "Reader view: " + extReaderPageMode().label
+
+    /** Dock back/next while an extension chapter is open. True if handled. */
+    private fun extReaderStep(dir: String): Boolean {
+        val source = extReaderSource ?: return false
+        val book = extReaderBook ?: return false
+        if (extensionsVisible()) return false
+        val next = extReaderIndex + if (dir == "next") 1 else -1
+        if (next !in extReaderChapters.indices) {
+            toast(if (dir == "next") "This is the latest chapter" else "This is the first chapter")
+            return true
+        }
+        openExtChapter(source, book, extReaderChapters, next)
+        return true
+    }
+
+    /** Leaving the reader page for any other page ends extension stepping. */
+    private fun clearExtReader() {
+        extReaderSource = null
+        extReaderBook = null
+        extReaderChapters = emptyList()
+        extReaderIndex = -1
+        extReaderContent = null
     }
 
     // ------------------------------------------------------------------ guided tour
@@ -4494,7 +4595,7 @@ return t.length>=40?'TXT:'+t:'';
 
     private fun startTour(manual: Boolean, attempt: Int = 0) {
         if (!::tourOverlay.isInitialized || tourOverlay.isRunning()) return
-        hideHome()
+        hideExtensions()
         handler.postDelayed({
             if (isFinishing) return@postDelayed
             if (!modeCapsule.isShown || !extractBtn.isShown) {
@@ -4636,40 +4737,6 @@ return t.length>=40?'TXT:'+t:'';
             .show()
     }
 
-    private fun refreshHome() {
-        if (!::homeView.isInitialized) return
-        val novel = siteShortcuts().map { HomeSite(it.first, it.second) }
-        homeView.render(homeRecents(), novel, comicSiteShortcuts())
-    }
-
-    /** Webtoon / comic starting points. Edit this list to add your own sites. */
-    private fun comicSiteShortcuts(): List<HomeSite> = listOf(
-        HomeSite("Webtoon", "https://www.webtoons.com/"),
-        HomeSite("Tapas", "https://tapas.io/"),
-        HomeSite("MangaDex", "https://mangadex.org/")
-    )
-
-    /** The last few real pages you read: no Google searches, no site front pages, no chatbot pages. */
-    private fun homeRecents(): List<HomeRecent> {
-        val botHosts = try {
-            val a = bots()
-            (0 until a.length()).mapNotNull { Uri.parse(a.getJSONObject(it).getString("u")).host?.removePrefix("www.") }
-        } catch (_: Exception) { emptyList() }
-        val out = ArrayList<HomeRecent>()
-        val seen = HashSet<String>()
-        for (h in Store.history(this)) {
-            val u = try { Uri.parse(h.url) } catch (_: Exception) { continue }
-            val host = u.host?.removePrefix("www.") ?: continue
-            if (host.contains("google.") || host in botHosts) continue
-            val path = u.path.orEmpty()
-            if (path.isEmpty() || path == "/") continue
-            if (!seen.add(h.url)) continue
-            out.add(HomeRecent(h.title.ifBlank { host }, h.url, host, h.time))
-            if (out.size >= 4) break
-        }
-        return out
-    }
-
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
         handleIntent(intent)
@@ -4681,7 +4748,8 @@ return t.length>=40?'TXT:'+t:'';
         // LNReader/Taihon hub callback: open the shared novel URL in the novel pane.
         val hubUrl = Hub.urlFromIntent(it)
         if (hubUrl != null) {
-            hideHome()
+            hideExtensions()
+            clearExtReader()
             setMode(Mode.NOVEL)
             novelWv.loadUrl(hubUrl)
             return
@@ -4689,7 +4757,8 @@ return t.length>=40?'TXT:'+t:'';
         if (it.action != Intent.ACTION_SEND) return
         val t = it.getStringExtra(Intent.EXTRA_TEXT) ?: return
         val m = Regex("https?://\\S+").find(t) ?: return
-        hideHome()
+        hideExtensions()
+        clearExtReader()
         setMode(Mode.NOVEL)
         novelWv.loadUrl(m.value)
     }
@@ -4999,7 +5068,8 @@ return t.length>=40?'TXT:'+t:'';
     }
 
     private fun switchBrowserTab(index: Int) {
-        hideHome()
+        hideExtensions()
+        clearExtReader()
         if (index !in browserTabs.indices || index == activeTabIndex) return
         saveCurrentTabState()
         activeTabIndex = index
@@ -5046,7 +5116,8 @@ return t.length>=40?'TXT:'+t:'';
     }
 
     private fun newBrowserTab(url: String) {
-        hideHome()
+        hideExtensions()
+        clearExtReader()
         saveCurrentTabState()
         browserTabs.add(BrowserTab("New Tab", url))
         activeTabIndex = browserTabs.lastIndex
@@ -5648,7 +5719,7 @@ return t.length>=40?'TXT:'+t:'';
     /** Shown in Novel and Scanning mode only; Real-time never prefetches whole chapters. */
     private fun refreshPrefetchChip() {
         if (!::prefetchChip.isInitialized) return
-        val show = currentReadMode() != ReadMode.REALTIME && mode != Mode.CHAT && !homeVisible()
+        val show = currentReadMode() != ReadMode.REALTIME && mode != Mode.CHAT && !extensionsVisible()
         prefetchChip.visibility = if (show) View.VISIBLE else View.GONE
         val on = Prefs.bool(this, "prefetchNextChapter")
         prefetchChip.text = if (on) "Ahead ON" else "Ahead OFF"
@@ -6286,7 +6357,8 @@ return t.length>=40?'TXT:'+t:'';
     private fun go(s0: String) {
         val s = s0.trim()
         if (s.isEmpty()) return
-        hideHome()
+        hideExtensions()
+        clearExtReader()
         val u = when {
             s.startsWith("http://") || s.startsWith("https://") -> s
             !s.contains(' ') && s.contains('.') -> "https://$s"
@@ -7485,6 +7557,7 @@ return t.length>=40?'TXT:'+t:'';
 
     // ▶ / ◀ : go to next/prev chapter and handle it. Screen mode is never changed.
     private fun step(dir: String, internal: Boolean = false) {
+        if (!internal && extReaderStep(dir)) return
         val nowMs = System.currentTimeMillis()
         if (!internal && dir == navStepDir && nowMs - navStepAt < 8_000L &&
             (autoCopy || polling || nowMs - navStepAt < 1_500L)) {
@@ -9349,7 +9422,7 @@ Do not invent text. Keep each translation short enough to fit a speech bubble.
             return
         }
         for (c in retryList) failedRetryTries.remove(keyOf(c))   // fallback retries have their own limit
-        val onScreen = lastChapter?.let { keyOf(it) == key } == true && !homeVisible()
+        val onScreen = lastChapter?.let { keyOf(it) == key } == true && !extensionsVisible()
         if (onScreen) {
             scheduleFailedRetry(retryList, 15_000L)
             showProviderFailedDialog()
@@ -10224,7 +10297,8 @@ Do not invent text. Keep each translation short enough to fit a speech bubble.
             "🔬 OCR Log — copy everything",
             "🧹 Clear OCR Log (then reproduce the problem)",
             menuDetectorLabel(), menuRealtimeAutoOcrLabel(), menuEngine2Label(), menuUnlockCopyLabel(),
-            "Scripts", "Ad blocking"
+            "Scripts", "Ad blocking",
+            "Extensions", "Workspace", menuExtReaderLabel()
         )
         // Rows that are not offered here. Their underlying features and code remain unchanged.
         val hidden = setOf(2, 6, 8, 10, 11, 13, 17, 18, 25)
@@ -10234,10 +10308,11 @@ Do not invent text. Keep each translation short enough to fit a speech bubble.
             16 to Ic.RELOAD, 19 to Ic.BOOK, 20 to Ic.TEXT, 21 to Ic.SLIDERS, 23 to Ic.TEXT, 24 to Ic.LOCK,
             27 to Ic.SHIELD, 28 to Ic.TEXT, 29 to Ic.SLIDERS, 30 to Ic.TRANSLATE, 31 to Ic.GLOBE, 32 to Ic.SPARK, 33 to Ic.SPARK, 34 to Ic.TRANSLATE, 35 to Ic.SPARK, 36 to Ic.TEXT, 37 to Ic.TEXT, 38 to Ic.TEXT,
             39 to Ic.RELOAD, 40 to Ic.CLOCK, 41 to Ic.CLOCK, 22 to Ic.SEARCH, 42 to Ic.SEARCH, 43 to Ic.TRANSLATE, 44 to Ic.CLOCK, 45 to Ic.SEARCH, 46 to Ic.SPARK, 47 to Ic.SPARK, 48 to Ic.TRANSLATE, 49 to Ic.RELOAD, 50 to Ic.SEARCH, 51 to Ic.SPARK, 52 to Ic.SEARCH, 53 to Ic.SLIDERS, 54 to Ic.SPARK, 55 to Ic.TRANSLATE, 56 to Ic.SHARE, 57 to Ic.SEARCH, 58 to Ic.SEARCH, 59 to Ic.RELOAD, 60 to Ic.SEARCH, 61 to Ic.TRANSLATE, 62 to Ic.SPARK, 63 to Ic.TEXT,
-            64 to Ic.SLIDERS, 65 to Ic.SHIELD
+            64 to Ic.SLIDERS, 65 to Ic.SHIELD, 66 to Ic.GRID, 67 to Ic.GLOBE, 68 to Ic.BOOK
         )
         // Everyday rows stay open; everything technical lives behind one ADVANCED fold.
         val daily = listOf(
+            "GO" to listOf(66, 67, 68),
             "COMMUNITY" to listOf(56),
             "LIBRARY" to listOf(0, 4, 1, 3),
             "TRANSLATE" to listOf(5, 33, 54, 7),
@@ -10406,6 +10481,15 @@ Do not invent text. Keep each translation short enough to fit a speech bubble.
                     dlg.dismiss()
                     BrowserToolsUi.showAdBlocking(this) { refresh(15, menuAdBlockLabel()) }
                 }
+                66 -> { dlg.dismiss(); showExtensions() }
+                67 -> { dlg.dismiss(); hideExtensions() }
+                68 -> {
+                    val nextMode = ExtReader.nextMode(extReaderPageMode())
+                    Prefs.put(this, "extReaderPageMode", nextMode.name)
+                    refresh(i, menuExtReaderLabel())
+                    if (extReaderContent != null && !extensionsVisible()) renderExtReader()
+                    toast("Reader view: " + nextMode.label)
+                }
                 63 -> {
                     Prefs.put(this, "unlockCopy", if (unlockCopyOn()) "0" else "1")
                     applyUnlockCopy()
@@ -10535,9 +10619,9 @@ Do not invent text. Keep each translation short enough to fit a speech bubble.
         fun addTile(t: Pair<LinearLayout, (Boolean) -> Unit>) {
             tiles.addView(t.first, LinearLayout.LayoutParams(0, dp(76), 1f).also { it.setMargins(dp(4), 0, dp(4), 0) })
         }
-        addTile(tile(Ic.HOME, "Home", false) {
+        addTile(tile(Ic.GRID, "Extensions", false) {
             dlg.dismiss()
-            showHome()
+            showExtensions()
         })
         addTile(tile(Ic.SHARE, "Share", false) {
             dlg.dismiss()
@@ -11392,7 +11476,8 @@ ${rows.take(220).joinToString("\n")}
         val labels = l.map { it.name + (if (it.lastTitle.isNotEmpty()) "\n↳ " + it.lastTitle else "") }
         listDialog("🔖 Bookmarks (long-press to delete)", labels,
             { i ->
-                hideHome()
+                hideExtensions()
+                clearExtReader()
                 if (mode == Mode.CHAT) setMode(Mode.SPLIT)
                 novelWv.loadUrl(l[i].lastUrl.ifEmpty { l[i].url })
             },            { i -> Store.removeBookmark(this, i) })
@@ -11467,9 +11552,11 @@ ${rows.take(220).joinToString("\n")}
     override fun onBackPressed() {
         when {
             ::tourOverlay.isInitialized && tourOverlay.isRunning() -> tourOverlay.finish()
-            homeVisible() -> super.onBackPressed()
+            extensionsVisible() && extensionsView.handleBack() -> Unit
+            extensionsVisible() -> super.onBackPressed()
+            extReaderSource != null -> showExtensions()
             activeWv.canGoBack() -> activeWv.goBack()
-            else -> showHome()
+            else -> showExtensions()
         }
     }
 
