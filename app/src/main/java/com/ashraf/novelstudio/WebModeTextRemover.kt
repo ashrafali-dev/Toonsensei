@@ -27,6 +27,93 @@ internal object WebModeTextRemover {
     private const val MAX_PIXELS = 14_000_000L
     private const val MAX_BYTES = 18 * 1024 * 1024
 
+    /**
+     * Erase lettering inside detector text boxes / OCR lines on flat paper.
+     *
+     * Restored after the Scan/Live pipeline restore dropped this entry point while
+     * ManualExtractPipeline still calls it. For each text region the paper colour is
+     * estimated from the ring around the box (median, flatness-checked); only pixels
+     * inside the box that differ from that paper are painted over, clipped to the
+     * balloon outline when one is known. Ambiguous/artwork regions are left alone.
+     *
+     * @return number of pixels changed.
+     */
+    fun eraseDetected(
+        bitmap: Bitmap,
+        dets: List<BubbleDetectorCore.Det>?,
+        recognizedLines: List<OcrBlock> = emptyList(),
+        onOcrRegionErased: ((OcrBlock) -> Unit)? = null,
+        inpaint: ((x0: Int, y0: Int, rw: Int, rh: Int, mask: ByteArray) -> IntArray?)? = null
+    ): Int {
+        if (dets.isNullOrEmpty() && recognizedLines.isEmpty()) return 0
+        val width = bitmap.width
+        val height = bitmap.height
+        if (width < 8 || height < 8 || !bitmap.isMutable) return 0
+        val balloons = dets.orEmpty().filter { it.label == BubbleDetectorCore.CLS_BUBBLE }
+        var changed = 0
+
+        fun eraseBox(l0: Int, t0: Int, r0: Int, b0: Int, balloon: BubbleDetectorCore.Det?): Int {
+            val l = l0.coerceIn(0, width - 1)
+            val t = t0.coerceIn(0, height - 1)
+            val r = r0.coerceIn(l + 1, width)
+            val b = b0.coerceIn(t + 1, height)
+            if (r - l < 2 || b - t < 2 || (r - l).toLong() * (b - t) > 1_250_000L) return 0
+            val padX = max(4, (r - l) / 4).coerceAtMost(48)
+            val padY = max(4, (b - t) / 2).coerceAtMost(48)
+            val x0 = max(0, l - padX)
+            val y0 = max(0, t - padY)
+            val x1 = min(width, r + padX)
+            val y1 = min(height, b + padY)
+            val rw = x1 - x0
+            val rh = y1 - y0
+            val region = IntArray(rw * rh)
+            bitmap.getPixels(region, 0, rw, x0, y0, rw, rh)
+            val paper = estimateFlatBackground(region, rw, rh, l - x0, t - y0, r - x0, b - y0)
+                ?: return 0
+            var n = 0
+            for (y in t until b) {
+                for (x in l until r) {
+                    if (balloon != null && !balloon.contains(x.toFloat(), y.toFloat())) continue
+                    val idx = (y - y0) * rw + (x - x0)
+                    if (distance(region[idx], paper) > 30f) {
+                        region[idx] = paper
+                        n++
+                    }
+                }
+            }
+            if (n > 0) bitmap.setPixels(region, 0, rw, x0, y0, rw, rh)
+            return n
+        }
+
+        for (text in dets.orEmpty().filter {
+            it.label == BubbleDetectorCore.CLS_TEXT_BUBBLE || it.label == BubbleDetectorCore.CLS_TEXT_FREE
+        }) {
+            val balloon = balloons.asSequence()
+                .filter { it.contains((text.l + text.r) / 2f, (text.t + text.b) / 2f) }
+                .minByOrNull { it.area }
+            changed += eraseBox(text.l - 2, text.t - 2, text.r + 2, text.b + 2, balloon)
+        }
+        for (line in recognizedLines) {
+            if (line.w < 2f || line.h < 2f || line.text.isBlank()) continue
+            val balloon = balloons.asSequence()
+                .filter { it.contains(line.cx, line.cy) }
+                .minByOrNull { it.area } ?: continue
+            val px = (line.fontPx * 0.08f).toInt().coerceIn(1, 4)
+            val py = (line.fontPx * 0.12f).toInt().coerceIn(1, 5)
+            val n = eraseBox(
+                (line.cx - line.w / 2f).toInt() - px,
+                (line.cy - line.h / 2f).toInt() - py,
+                (line.cx + line.w / 2f).toInt() + px,
+                (line.cy + line.h / 2f).toInt() + py,
+                balloon
+            )
+            changed += n
+            if (n >= max(24, (line.w.toLong() * line.h * 6L / 100L).toInt()))
+                onOcrRegionErased?.invoke(line)
+        }
+        return changed
+    }
+
     fun cleanAndCache(
         context: Context,
         sourceUrl: String,

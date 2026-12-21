@@ -1211,7 +1211,13 @@ internal object WebModeWriter {
      * Draws each translated paragraph on the spot of its original text. [translated] is index-aligned
      * with [WebModeLayout.bubbles]; a null/blank entry leaves that bubble's original text untouched.
      */
-    fun bubbleScript(layout: WebModeLayout, translated: List<String?>, font: String, pageId: String): String {
+    fun bubbleScript(
+        layout: WebModeLayout,
+        translated: List<String?>,
+        font: String,
+        pageId: String,
+        requiredBubbleKeys: Set<String> = emptySet()
+    ): String {
         val arr = JSONArray()
         // The cleaner records exactly which bubbles it erased (flat and artwork alike). The cleaned image is
         // shown only if every ERASED bubble of that image has a translation; otherwise the original <img>
@@ -1288,6 +1294,7 @@ internal object WebModeWriter {
                                 .put(r5(Math.max(0f, mr))).put(r5(Math.max(0f, mb))))
                     }
                 }
+                .put("rq", if (t.isNotBlank() && WebModeLayout.bubbleIdentity(b) in requiredBubbleKeys) 1 else 0)
                 .put("bg", css(b.bg)).put("fg", css(b.fg)).put("g2", css(b.fg2)).put("sf", b.soft).put("o", if (b.stroke != 0) css(b.stroke) else "")
                 // If the source image was cleaned, keep the local text-box cover until the replacement really loads.
                 // The clean image removes only the recognized lettering patch; failed/unsupported sources retain the
