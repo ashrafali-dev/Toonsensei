@@ -5,50 +5,23 @@ import android.graphics.Bitmap
 import android.util.Log
 
 /*
- * OCR routing. Exactly two engines exist: Google Lens (online, optional) and ML Kit (on-device, default and
- * the fallback for every Lens failure). Older builds also had Paddle / RapidOCR / Japanese-manga engines; they
- * were removed because they did not read pages reliably on phones.
+ * OCR routing for Scan/Live. Exactly two choices exist, decided in
+ * Engine2Bridge: Engine v2 PP-OCR (default, reads slices in
+ * WebModeExtractor.readSlice) and ML Kit (only when the user explicitly
+ * chose it in the menu). Google Lens is NOT part of Scan/Live any more:
+ * there is no Lens branch here, no Lens fallback, and no silent switch to
+ * ML Kit when Engine v2 models are missing (scanning stops with a message
+ * instead — see Engine2Bridge.missingMessage).
+ *
+ * This router therefore only ever runs ML Kit, and WebModeExtractor guards
+ * every entry so it is reached only in MLKIT_EXPLICIT mode.
  */
 
 /** Short, user-visible name of the engine that produced the LAST OCR result (shown in the activity chip). */
-/**
- * How Lens failed, so only real connectivity/rate-limit trouble triggers a fallback.
- *
- * ML Kit must stay a last resort: when a coding bug was treated as an outage, a whole scan silently ran on
- * ML Kit and looked "finished" with worse text. Only the categories below are genuine Lens-side failures.
- */
-internal object LensFailure {
-    private const val PAUSE_AFTER = 5
-
-    /** Consecutive panels that could not reach Lens at all, across the whole scan. */
-    @Volatile private var consecutive = 0
-    @Volatile var paused: Boolean = false
-        private set
-
-    fun isConnectivityOrLimit(message: String): Boolean {
-        val m = message.lowercase()
-        return m.contains("http 429") || m.contains("http 403") ||
-            m.contains("timeout") || m.contains("timed out") ||
-            m.contains("no internet") || m.contains("dns") || m.contains("unknownhost") ||
-            m.contains("connection") || m.contains("socket") || m.contains("paused after")
-    }
-
-    /** One panel could not reach Lens. Returns true when the session should pause. */
-    fun recordUnreachable(): Boolean {
-        val n = ++consecutive
-        if (n >= PAUSE_AFTER) { paused = true; return true }
-        return false
-    }
-
-    fun recordReachable() { consecutive = 0 }
-
-    fun resetSession() { consecutive = 0; paused = false }
-}
-
 internal object OcrEngineStatus {
     @Volatile var label: String = ""
-    /** Safe diagnostic from the latest FOREGROUND Lens scan; read-ahead results must not overwrite it. */
-    @Volatile var lastLensDiagnostic: String = "No Google Lens request captured yet"
+    /** Kept for the diagnostic row; Scan/Live no longer makes Lens requests. */
+    @Volatile var lastLensDiagnostic: String = "Google Lens is not used in Scan/Live (Engine v2 PP-OCR only)"
     private val threadLensDiagnostic = ThreadLocal<String>()
     private val threadRouteTicket = ThreadLocal<Long>()
     private val threadRouteForeground = ThreadLocal<Boolean>()
@@ -77,42 +50,34 @@ internal object OcrEngineStatus {
 
     fun currentLensDiagnostic(): String = threadLensDiagnostic.get() ?: lastLensDiagnostic
 
-    /**
-     * Diagnostic produced by THIS thread's Lens call only, or null when this thread made no Lens request
-     * (e.g. the image was skipped locally by the non-bubble pre-filter, or answered from cache). Never
-     * falls back to [lastLensDiagnostic], so a log line cannot show another request's timing/size.
-     */
     fun threadLensDiagnosticOrNull(): String? = threadLensDiagnostic.get()
 
     @Synchronized
     fun finishRoute(ticket: Long, foreground: Boolean, actual: String) {
-        // Use the most recently started visible scan, not whichever network request happened to finish last.
+        // Use the most recently started visible scan, not whichever request happened to finish last.
         if (foreground && ticket == latestForegroundRouteTicket) label = actual
         threadLensDiagnostic.remove()
         threadRouteTicket.remove()
         threadRouteForeground.remove()
     }
-    /** Last Lens failure that made the router fall back to ML Kit (shown in the OCR engine dialog). */
+
+    /** Last OCR failure worth showing in the OCR engine dialog. */
     @Volatile var lastError: String = ""
     @Volatile private var lastToast: String = ""
-
     @Volatile private var lastCopied: String = ""
-
     @Volatile private var lastRouteToast: String = ""
 
     /** Announces only when the real engine changes, not on every real-time OCR frame. */
     @Synchronized
     fun announceRoute(context: Context?, selected: String, actual: String) {
-        // Real-time scanning can OCR successive screenshots concurrently. A result-specific toast
-        // may arrive late and say "no text found" after another screenshot was read successfully.
-        // Announce the selected engine only; per-image results remain available in the logs.
-        if (selected != "lens" || context == null || lastRouteToast == "Google Lens") return
-        lastRouteToast = "Google Lens"
+        val name = describe(selected, actual, false).ifBlank { return }
+        if (context == null || lastRouteToast == name) return
+        lastRouteToast = name
         android.os.Handler(android.os.Looper.getMainLooper()).post {
             try {
                 android.widget.Toast.makeText(
                     context,
-                    "OCR engine: Google Lens",
+                    "OCR engine: $name",
                     android.widget.Toast.LENGTH_SHORT
                 ).show()
             } catch (_: Throwable) {}
@@ -138,145 +103,62 @@ internal object OcrEngineStatus {
         }
     }
 
+    /** The real name of the engine that read — never a preference guess. */
     fun describe(selected: String, used: String, fellBack: Boolean): String = when {
-        used == "lens" -> "Google Lens"
-        used == "lens(empty)" -> "Google Lens (no text found)"
-        used == "lens(error)" -> "Google Lens (request failed)"
-        used == "lens(cancelled)" -> "Google Lens (cancelled)"
-        used == "lens(paused)" -> "Google Lens (limit reached)"
-        used == "lens(internal-error)" -> "Google Lens (internal error)"
-        used == "mlkit(lens-error-fallback)" -> "ML Kit (Lens request failed)"
-        used == "mlkit(lens-empty-fallback)" -> "ML Kit (Lens found no text)"
-        used == "mlkit(lens-select-error)" -> "ML Kit (Lens unavailable)"
-        used.startsWith("mlkit") && fellBack -> "ML Kit (fallback)"
-        used.startsWith("mlkit") -> "ML Kit"
+        used == "engine2" || selected == "engine2" -> "Engine v2 PP-OCR"
+        used.startsWith("mlkit") || selected == "mlkit" -> "ML Kit (chosen in menu)"
         else -> ""
     }
 }
 
 internal class RoutingOcrEngine : OcrEngine {
-    private companion object {
-        /** Cap on how long a foreground Lens route waits for the shared gate (see OcrGate.run(timeoutMs)). */
-        const val FOREGROUND_LENS_GATE_TIMEOUT_MS = 1_200L
-    }
-
     @Volatile private var appContext: Context? = null
     private val mlKit: OcrEngine = MlKitOcrEngine()
-    @Volatile private var selectedMode: String = "mlkit"
-    private var activeMode: String = ""
-    private var activeCustom: OcrEngine? = null
+    /** "engine2" (default) or "mlkit" (explicit menu choice). Nothing else exists. */
+    @Volatile private var selectedMode: String = "engine2"
 
-    // Per OCR thread: was the most recent routed read answered by Lens? Visible scans and read-ahead use different threads.
-    private val lensThread = ThreadLocal<Boolean>()
+    /** Scan/Live never uses remote text detection any more. */
+    fun usesRemoteTextDetection(): Boolean = false
 
-    /** True when the last OCR call on this thread was answered by Lens; avoids another upload for a rescan. */
-    fun lastRouteUsedLens(): Boolean = lensThread.get() == true
+    /** Kept for callers; there is no concurrent Lens client to prepare. */
+    fun prepareForConcurrentLens(script: OcrScript) {}
 
-    /** Lens itself returns text boxes, so use its normal recognition call instead of a repeated fast request. */
-    fun usesRemoteTextDetection(): Boolean = selectedMode == "lens"
+    fun lensReadyForParallelScan(): Boolean = false
 
-    /**
-     * Initialize the selected Lens client before launching parallel visible-panel requests. The first
-     * call still goes through OcrGate so switching away from a local model never closes it mid-inference.
-     */
-    fun prepareForConcurrentLens(script: OcrScript) {
-        if (selectedMode != "lens" || canRunLensConcurrently()) return
-        OcrGate.run { active(script) }
-    }
-
-    /**
-     * True once a full scan may issue Lens requests from several threads at once.
-     *
-     * The scan calls this AFTER prepareForConcurrentLens(), so the engine is already active and the shared
-     * local-inference gate has nothing left to protect. Without it every worker fell through to the
-     * bounded-gate path and paid FOREGROUND_LENS_GATE_TIMEOUT_MS of serialisation per panel — the reason a
-     * 116-panel chapter still took 191 s after the pools were widened.
-     */
-    @Synchronized
-    fun lensReadyForParallelScan(): Boolean =
-        selectedMode == "lens" && activeMode == "lens" && activeCustom is LensOcrEngine
-
-    /** Only bypass the shared local-inference gate after the Lens client is fully active. */
-    @Synchronized
-    private fun canRunLensConcurrently(): Boolean =
-        selectedMode == "lens" && activeMode == "lens" && activeCustom is LensOcrEngine
+    /** No routed read is answered by Lens in Scan/Live. */
+    fun lastRouteUsedLens(): Boolean = false
 
     /** Called by WebMode before the first OCR pass so the chosen engine follows the Settings value. */
     @Synchronized
     fun configure(context: Context) {
         appContext = context.applicationContext
-        // Only ML Kit and Google Lens exist. A value saved by an older build (paddle_*, rapid_onnx, manga)
-        // is migrated to ML Kit once, so nothing keeps pointing at a deleted engine.
-        var requested = Prefs.get(context, "ocrEngine", "mlkit")
-        if (requested != "mlkit" && requested != "lens") {
-            Prefs.put(context, "ocrEngine", "mlkit")
-            requested = "mlkit"
+        Engine2Bridge.migrateOnce(context)
+        // Only Engine v2 and ML Kit exist. Any older saved value (lens,
+        // paddle_*, rapid_onnx, manga) is migrated to Engine v2 once, so
+        // nothing keeps pointing at a removed engine.
+        var requested = Prefs.get(context, "ocrEngine", "engine2")
+        if (requested != "engine2" && requested != "mlkit") {
+            Prefs.put(context, "ocrEngine", "engine2")
+            requested = "engine2"
         }
-        // Keep the Lens connection warm (cheap no-op unless it has been idle for a while).
-        if (requested == "lens") LensOcrEngine.warmUp(context)
-        if (requested != selectedMode) {
-            // The old engine is released by active() INSIDE OcrGate; do not close it here while a scan is running.
-            selectedMode = requested
-        }
+        selectedMode = requested
     }
 
-    private fun active(@Suppress("UNUSED_PARAMETER") script: OcrScript): OcrEngine {
-        val mode = selectedMode
-        synchronized(this) {
-            if (activeCustom != null && activeMode != mode) {
-                try { activeCustom?.close() } catch (_: Exception) {}
-                activeCustom = null
-                activeMode = ""
-            }
-        }
-        if (mode != "lens") return mlKit
-        synchronized(this) {
-            if (activeCustom == null || activeMode != mode) {
-                try { activeCustom?.close() } catch (_: Exception) {}
-                val context = appContext
-                    ?: throw OcrUnavailableException("OCR engine has not been initialized")
-                activeCustom = LensOcrEngine(context).also { LensOcrEngine.warmUp(context) }
-                activeMode = mode
-            }
-            return activeCustom ?: mlKit
-        }
-    }
-
-    private fun useful(result: OcrResult): Boolean =
-        result.blocks.sumOf { block -> block.text.count { ch -> ch.isLetterOrDigit() } } >= 2
+    /** The only engine this router can run. Engine v2 reads slices itself, upstream. */
+    private fun active(@Suppress("UNUSED_PARAMETER") script: OcrScript): OcrEngine = mlKit
 
     private fun route(bitmap: Bitmap, script: OcrScript, run: (OcrEngine) -> OcrResult): OcrResult {
         val waited = OcrGate.Waited()
         val t0 = android.os.SystemClock.elapsedRealtime()
         val foregroundRoute = !OcrGate.isBackgroundThread()
         val statusTicket = OcrEngineStatus.beginRoute(foregroundRoute)
-        lensThread.set(false)
         var used = "?"
-        var fellBack = false
         try {
-            val routeBlock: () -> OcrResult = {
-                routeInner(bitmap, script, run) { engine, fb -> used = engine; fellBack = fb }
+            val result = OcrGate.run(waited) {
+                used = "mlkit"
+                run(active(script))
             }
-            // Do not queue visible Lens OCR behind a remote read-ahead request. Local model engines
-            // and the first Lens activation still use the serialized gate for safe lifecycle changes.
-            // The Lens client is network-bound and safe for overlapping requests, so once it is active there is
-            // nothing for the shared local-inference gate to protect. Gating it anyway is what serialised a full
-            // scan: every worker waited out the gate one after another.
-            val concurrentLens = canRunLensConcurrently()
-            val result = when {
-                OcrGate.isBackgroundThread() -> OcrGate.run(waited, routeBlock)
-                concurrentLens -> OcrGate.runLensForeground(waited, routeBlock)
-                // Foreground with Lens selected but not yet active (first call / activation in progress): the
-                // route body still initializes Lens. Bound the gate wait so this never stalls unboundedly
-                // behind a local inference (the "concurrentLens=false, gateWaitMs=300–600 ms" case). ML Kit
-                // keeps the fully serialized, no-timeout gate because it shares the model the lock protects.
-                selectedMode == "lens" -> OcrGate.run(waited, timeoutMs = FOREGROUND_LENS_GATE_TIMEOUT_MS, block = routeBlock)
-                else -> OcrGate.run(waited, routeBlock)
-            }
-            // Stamp the label onto the result itself. The global OcrEngineStatus.label is overwritten by any
-            // concurrent route (read-ahead / a later empty frame), which made the "OCR: … engine=" line claim
-            // "no text found" while blocks were actually returned. The per-result label can never be stale.
-            result.engineLabel = OcrEngineStatus.describe(selectedMode, used, fellBack)
+            result.engineLabel = OcrEngineStatus.describe(selectedMode, used, false)
             return result
         } catch (e: OcrUnavailableException) {
             // ML Kit model missing/failed must be said out loud, never a silent empty panel.
@@ -286,14 +168,12 @@ internal class RoutingOcrEngine : OcrEngine {
                     "Download Engine v2 models in Menu → ADVANCED → WEBTOON TOOLS, or reinstall the app.")
             throw e
         } finally {
-            val actualLabel = OcrEngineStatus.describe(selectedMode, used, fellBack)
+            val actualLabel = OcrEngineStatus.describe(selectedMode, used, false)
             OcrEngineStatus.finishRoute(statusTicket, foregroundRoute, actualLabel)
-            // Tell the user which engine is selected; per-scan diagnostics remain in the foreground status.
             OcrEngineStatus.announceRoute(appContext, selectedMode, actualLabel)
-            // Diagnostic line: ids/timings only, never the recognised text.
             val routeLine = "requestedEngine=$selectedMode language=${script.name} " +
-                "activeEngine=$used fallbackUsed=$fellBack " +
-                "job=${Thread.currentThread().name} concurrentLens=${!OcrGate.isBackgroundThread() && canRunLensConcurrently()} " +
+                "activeEngine=$used fallbackUsed=false " +
+                "job=${Thread.currentThread().name} " +
                 "gateWaitMs=${waited.ms} totalMs=${android.os.SystemClock.elapsedRealtime() - t0} " +
                 "image=${bitmap.width}x${bitmap.height}" +
                 (if (OcrEngineStatus.lastError.isNotBlank()) " lastRouterError=${OcrEngineStatus.lastError.take(120)}" else "")
@@ -302,162 +182,13 @@ internal class RoutingOcrEngine : OcrEngine {
         }
     }
 
-    private fun routeInner(
-        bitmap: Bitmap, script: OcrScript, run: (OcrEngine) -> OcrResult,
-        report: (String, Boolean) -> Unit
-    ): OcrResult {
-        val chosen = try {
-            active(script)
-        } catch (e: Exception) {
-            Log.w("NovelStudioOCR", "Could not select ${selectedMode}: ${e.message}")
-            if (selectedMode == "lens") {
-                OcrEngineStatus.lastError = "lens ${script.name}: ${e.message ?: e.javaClass.simpleName}; using ML Kit"
-                report("mlkit(lens-select-error)", true)
-                lensThread.set(false)
-                return run(mlKit)
-            }
-            mlKit
-        } catch (e: OutOfMemoryError) {
-            if (selectedMode == "lens") {
-                OcrEngineStatus.lastError = "lens ${script.name}: out of memory"
-                report("lens(error)", false)
-                lensThread.set(false)
-                return OcrResult(emptyList())
-            }
-            mlKit
-        }
-        if (chosen === mlKit) { report("mlkit", selectedMode != "mlkit"); return run(mlKit) }
-
-        if (chosen is LensOcrEngine) {
-            // Lens is an online engine using an unofficial endpoint. Its failures are expected and must
-            // never be reported as Paddle failures or allowed to break the scanning workflow.
-            var lens: OcrResult? = null
-            var failure: String? = null
-            try {
-                lens = run(chosen)
-            } catch (e: OcrUnavailableException) {
-                failure = (e.message ?: "unavailable").take(160)
-                // "cancelled" = a newer scan replaced this one (scroll/page change): expected, not a Lens fault.
-                if (!failure.endsWith("cancelled")) OcrEngineStatus.toastOnce(appContext, "Google Lens request failed\n$failure")
-            } catch (e: InterruptedException) {
-                // A newer viewport owns the screen. Do not turn a cancelled OCR job into a slow ML Kit retry.
-                Thread.currentThread().interrupt()
-                OcrEngineStatus.lastError = "Google Lens request cancelled"
-                lensThread.set(false)
-                report("lens(cancelled)", false)
-                return OcrResult(emptyList())
-            } catch (e: Exception) {
-                // A bug in our own code (NPE, parse error, index out of bounds) is NOT a Lens outage. Falling
-                // back to ML Kit here silently turned every panel of a scan into an ML Kit read, which looked
-                // like "scan finished but everything is worse". Record it, fail this panel, keep Lens selected.
-                failure = (e.javaClass.simpleName + ": " + (e.message ?: "")).take(160)
-                // Still read the panel with ML Kit: a bug in the Lens path must not
-                // leave visible bubble text unread with no explanation.
-                Log.w("NovelStudioOCR", "lens failed unexpectedly; ML Kit fallback for this panel", e)
-                OcrEngineStatus.lastError = "lens ${script.name}: internal error $failure; using ML Kit"
-            } catch (e: OutOfMemoryError) {
-                failure = "out of memory"
-            }
-            if (failure != null) {
-                OcrEngineStatus.lastError = "lens ${script.name}: $failure"
-                Log.w("NovelStudioOCR", "lens unavailable ($failure)")
-                lensThread.set(false)
-                if (failure.endsWith("cancelled", ignoreCase = true)) {
-                    report("lens(cancelled)", false)
-                    return OcrResult(emptyList())
-                }
-                // EVERY Lens failure reads this panel with ML Kit. Leaving visible
-                // bubble text unread because the error message did not match a
-                // keyword list is the silent failure Ashraf hit: boxes on screen,
-                // no text, no explanation. Lens stays selected for the next panel.
-                if (LensFailure.isConnectivityOrLimit(failure) && LensFailure.recordUnreachable()) {
-                    OcrDiag.log("FALLBACK", "Lens unreachable 5x ($failure); ML Kit reads panels until Lens answers")
-                    OcrEngineStatus.toastOnce(appContext,
-                        "Lens limit reached — reading with ML Kit. Please wait a few minutes or check your connection.")
-                }
-                OcrDiag.log("FALLBACK", "panel used ML Kit: Lens failed with '$failure' (panel-only, next panel retries Lens)")
-                // This panel only: the next panel calls route() again and tries Lens first.
-                report("mlkit(lens-error-fallback)", true)
-                return try { run(mlKit) } catch (fallback: InterruptedException) {
-                    Thread.currentThread().interrupt()
-                    Log.i("NovelStudioOCR", "ML Kit fallback cancelled after Lens error; newer OCR job owns the viewport")
-                    OcrResult(emptyList())
-                } catch (fallback: Exception) {
-                    Log.w("NovelStudioOCR", "ML Kit fallback also failed after Lens error", fallback)
-                    OcrEngineStatus.lastError += "; ML Kit fallback failed: ${fallback.message ?: fallback.javaClass.simpleName}"
-                    OcrResult(emptyList())
-                } catch (oom: OutOfMemoryError) {
-                    OcrEngineStatus.lastError += "; ML Kit fallback ran out of memory"
-                    OcrResult(emptyList())
-                }
-            }
-            val blockCount = lens?.blocks?.size ?: 0
-            val letterCount = lens?.blocks?.sumOf { block -> block.text.count { ch -> ch.isLetterOrDigit() } } ?: 0
-            if (lens != null && useful(lens)) {
-                // Google Lens is an independent engine. Never supplement or merge its result with ML Kit.
-                OcrEngineStatus.setLensDiagnostic(
-                    "ROUTER_USE_LENS script=${script.name} image=${bitmap.width}x${bitmap.height} " +
-                    "blocks=$blockCount letters=$letterCount; ${OcrEngineStatus.currentLensDiagnostic()}"
-                )
-                Log.i("NovelStudioOCR", OcrEngineStatus.currentLensDiagnostic().take(1000))
-                lensThread.set(true)
-                LensFailure.recordReachable()   // Lens answered: the session is healthy again
-                report("lens", false)
-                return lens
-            }
-            // Only this thread's own Lens reply may be attached: a filtered/cached empty has no fresh
-            // diagnostic, and printing the global one made a 0 ms skip look like a 900 ms upload.
-            val engineDetail = OcrEngineStatus.threadLensDiagnosticOrNull()
-            val detailImageId = engineDetail?.let { Regex("imageId=([0-9a-f]+)").find(it)?.groupValues?.get(1) } ?: "none"
-            val emptyWhy = "ROUTER_LENS_EMPTY script=${script.name} image=${bitmap.width}x${bitmap.height} " +
-                "lensNull=${lens == null} blocks=$blockCount letters=$letterCount detailImageId=$detailImageId " +
-                "lensDetail=${engineDetail?.take(650) ?: "-"}"
-            OcrEngineStatus.setLensDiagnostic(emptyWhy)
-            Log.w("NovelStudioOCR", emptyWhy)
-            // Empty Lens OCR is still a Lens result; keep engines independent.
-            OcrEngineStatus.lastError = "Google Lens returned no usable text for ${script.name}; trying ML Kit fallback"
-            Log.w("NovelStudioOCR", OcrEngineStatus.lastError)
-            // Lens answered (HTTP 200) but read nothing while bubbles are on screen:
-            // ML Kit MUST try the same picture. This was the main silent failure —
-            // lensEmptyFallback defaulted off, so the panel stayed unread and the
-            // user only saw boxes with no text. Set lensEmptyFallback=0 to opt out.
-            if (lens != null && engineDetail?.contains("http=200") == true &&
-                appContext?.let { Prefs.get(it, "lensEmptyFallback", "1") } == "0") {
-                report("lens(empty)", false)
-                lensThread.set(true)
-                return lens ?: OcrResult(emptyList())
-            }
-            report("mlkit(lens-empty-fallback)", true)
-            lensThread.set(false)
-            return try { run(mlKit) } catch (fallback: InterruptedException) {
-                Thread.currentThread().interrupt()
-                Log.i("NovelStudioOCR", "ML Kit fallback cancelled after empty Lens result; newer OCR job owns the viewport")
-                OcrResult(emptyList())
-            } catch (fallback: Exception) {
-                Log.w("NovelStudioOCR", "ML Kit fallback failed after empty Lens result", fallback)
-                OcrEngineStatus.lastError += "; ML Kit fallback failed: ${fallback.message ?: fallback.javaClass.simpleName}"
-                OcrResult(emptyList())
-            } catch (oom: OutOfMemoryError) {
-                OcrEngineStatus.lastError += "; ML Kit fallback ran out of memory"
-                OcrResult(emptyList())
-            }
-        }
-
-        // Only Lens and ML Kit exist: any other engine object is unreachable, but never leave a scan unanswered.
-        report("mlkit", selectedMode != "mlkit")
-        return run(mlKit)
-    }
-
     override fun recognize(bitmap: Bitmap, script: OcrScript): OcrResult =
         route(bitmap, script) { it.recognize(bitmap, script) }
 
-    /** A user-triggered Extract bypasses the Google Lens result cache. */
+    /** Fresh read (no cache exists on the ML Kit path; kept for manual-extract callers). */
     fun recognizeFresh(bitmap: Bitmap, script: OcrScript, fastMode: Boolean = false): OcrResult =
         route(bitmap, script) {
-            when (it) {
-                is LensOcrEngine -> it.recognizeFresh(bitmap, script, fastMode)
-                else -> if (fastMode) it.recognizeFast(bitmap, script) else it.recognize(bitmap, script)
-            }
+            if (fastMode) it.recognizeFast(bitmap, script) else it.recognize(bitmap, script)
         }
 
     override fun recognizeFast(bitmap: Bitmap, script: OcrScript): OcrResult =
@@ -470,8 +201,10 @@ internal class RoutingOcrEngine : OcrEngine {
         route(bitmap, script) { it.recognizeRegion(bitmap, script) }
 
     /**
-     * Local-only fast read, never routed: used as a pre-filter so a silent panel costs no network round trip.
-     * The result is only ever used to decide "definitely no text"; nothing it returns is placed on the page.
+     * Local-only fast read, never routed: ML Kit pre-filter, used ONLY when
+     * ML Kit was explicitly chosen in the menu (callers guard on the mode).
+     * The result only decides "definitely no text"; nothing it returns is
+     * placed on the page.
      */
     fun recognizeLocalFast(bitmap: Bitmap, script: OcrScript): OcrResult =
         OcrGate.run { mlKit.recognizeFast(bitmap, script) }
@@ -479,15 +212,7 @@ internal class RoutingOcrEngine : OcrEngine {
     /** Never frees an engine while it is reading: the release runs on its own thread, behind OcrGate. */
     override fun close() {
         Thread({
-            try { OcrGate.run { closeNow() } } catch (_: Throwable) {}
+            try { OcrGate.run { mlKit.close() } } catch (_: Throwable) {}
         }, "ns-ocr-close").apply { isDaemon = true }.start()
-    }
-
-    @Synchronized
-    private fun closeNow() {
-        try { activeCustom?.close() } catch (_: Exception) {}
-        activeCustom = null
-        activeMode = ""
-        mlKit.close()
     }
 }

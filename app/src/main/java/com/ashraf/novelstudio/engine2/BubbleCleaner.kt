@@ -28,6 +28,16 @@ object BubbleCleaner {
         val bg: Engine2Core.BgSample?,
     )
 
+    /**
+     * Background sampling ONLY (no inpaint, no whole-page copy per region):
+     * the scan/extract path uses this so OCR speed is not spent on diffusion
+     * inpainting. The sampled bg still drives the bubble cover box at
+     * placement, which hides the old lettering. Full cleaning stays
+     * available via [cleanPage] for placement-time use.
+     */
+    fun sampleOnly(page: Bitmap, regions: List<Region>): List<CleanResult> =
+        regions.map { CleanResult(page, "deferred(sample-only)", sampleBackground(page, it)) }
+
     fun cleanPage(page: Bitmap, regions: List<Region>): Pair<Bitmap, List<CleanResult>> {
         var current = page
         val results = ArrayList<CleanResult>()

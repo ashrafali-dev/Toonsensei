@@ -304,11 +304,33 @@ internal class WebModeExtractor(
             onMain { req.onDone(WebModeOutcome.Failure(e, msg, diag)) }
         }
 
+        private fun langOf(script: OcrScript): String = when (script) {
+            OcrScript.KOREAN -> "ko"; OcrScript.JAPANESE -> "ja"
+            OcrScript.CHINESE -> "zh"; OcrScript.LATIN -> "en"
+        }
+
+        /**
+         * Model gate, checked BEFORE any scrolling/OCR: Engine v2 selected
+         * but its models missing means the scan stops here with the download
+         * path. Lens/ML Kit are never substituted silently.
+         */
+        private fun modelsMissingFor(script: OcrScript): Boolean =
+            Engine2Bridge.mode(wv.context, langOf(script)) == Engine2Bridge.Mode.MODELS_MISSING
+
+        private fun failModelsMissing() {
+            val msg = Engine2Bridge.missingMessage()
+            progress(msg, 0)
+            OcrEngineStatus.toastOnce(wv.context, msg)
+            fail(WebModeError.OCR_MODEL_UNAVAILABLE, msg)
+        }
+
         fun begin() {
+            // Gate first: no discovery scroll, no OCR, when models are missing.
+            if (modelsMissingFor(newScript("", startUrl).current)) { failModelsMissing(); return }
             ensureBridge(wv)
             if (req.visibleOnly) BubbleDetector.noteActivity() else BubbleDetector.scanStart()
             OcrDiag.log("JOB_BEGIN", "id=$id host=${diag.host} url=${startUrl.take(160)} visibleOnly=${req.visibleOnly} force=${req.force} " +
-                "ahead=${req.ahead} forceSrc=${!req.forceOcrSrc.isNullOrBlank()} engine=${Prefs.get(wv.context, "ocrEngine", "mlkit")} " +
+                "ahead=${req.ahead} forceSrc=${!req.forceOcrSrc.isNullOrBlank()} engine=${Engine2Bridge.displayName(wv.context)} " +
                 "accurate=$scanAccurate prefAccurate=${ScanMode.accurate(wv.context)} dir=${req.scanDirection} prefetch=${req.forceAccurate}")
             progress("Discovering chapter panels", 1)
             if ((req.force && !req.visibleOnly) || req.forceScreenOcr || scanHorizontal) {
@@ -323,6 +345,11 @@ internal class WebModeExtractor(
 
         // ---- read-ahead (real-time): OCR the next images below the screen, without scrolling anything
         fun beginAhead() {
+            // Read-ahead obeys the same gate: missing models = no OCR at all.
+            if (modelsMissingFor(newScript("", startUrl).current)) {
+                progress(Engine2Bridge.missingMessage(), 0)
+                aheadFinished(); return
+            }
             try {
                 if (SiteLearner.screenPreferred(wv.context, hostOf(wv.url.orEmpty()))) { aheadFinished(); return }
                 ensureBridge(wv)
@@ -405,6 +432,10 @@ internal class WebModeExtractor(
 
         private fun processAhead(refs: List<PanelRef>, pageUrl: String, lang: String) {
             val script = newScript(lang, pageUrl)
+            if (modelsMissingFor(script.current)) {
+                progress(Engine2Bridge.missingMessage(), 0)
+                return
+            }
             // Full-chapter inventory may legitimately contain hundreds of panels. Do not
             // reset its seen-set midway through the chapter or the batcher would start from panel 1 again.
             if (aheadDone.size > 5000) { aheadDone.clear(); aheadBlank.clear(); aheadFails.clear() }
@@ -765,23 +796,17 @@ internal class WebModeExtractor(
                 }
             }
             val script = newScript(meta.lang, meta.url)
+            if (modelsMissingFor(script.current)) { failModelsMissing(); return }
             // Lens is remote/network-bound: visible panels must not wait for the previous panel's
             // Lens response. Warm the engine safely first, then fetch and OCR a small viewport
             // concurrently. All local-model scans remain serial exactly as before.
             // Lens is a network round trip, so a scan of N panels used to cost N x (fetch + Lens) one after the
             // other — over five minutes for a 150-panel chapter. Full scans now overlap their Lens requests too,
             // bounded by LENS_SLICE_SLOTS so the phone and the endpoint are not flooded.
-            val lensParallel = req.ahead <= 0 && total >= 1 &&
-                Prefs.get(wv.context, "ocrEngine", "mlkit") == "lens"
-            if (lensParallel) {
-                (engine as? RoutingOcrEngine)?.let {
-                    it.configure(wv.context)
-                    it.prepareForConcurrentLens(script.current)
-                }
-                // A new scan starts with a clean slate: a pause carried over from a previous chapter would
-                // otherwise leave Lens closed for no reason.
-                if (!req.visibleOnly) LensFailure.resetSession()
-            }
+            // Scan/Live OCR is Engine v2 PP-OCR only (ML Kit only if explicitly
+            // chosen in the menu): there is no parallel Lens pool any more.
+            // Panels are read one by one; Engine2Bridge serialises inference.
+            val lensParallel = false
             val pool: ExecutorService? = if (lensParallel || (total > 1 && !req.visibleOnly)) {
                 val threads = if (lensParallel) minOf(SCAN_FETCH_THREADS, total) else FETCH_THREADS
                 Executors.newFixedThreadPool(threads) { r -> Thread(r, "ns-webmode-fetch") }
@@ -878,7 +903,7 @@ internal class WebModeExtractor(
                     }
                 }
                 val tFetch = SystemClock.elapsedRealtime()
-                progress("Loading image ${i + 1}/$total", if (lensParallel) scanProg.fetching(i) else 10 + i * 89 / total)
+                progress("Step 1/3 loading image ${i + 1}/$total", if (lensParallel) scanProg.fetching(i) else 10 + i * 89 / total)
                 // The current panel passed the cache check above, so fetch it even if its ahead read
                 // only just missed its completion deadline. Future look-ahead slots remain cache-aware.
                 submitFetch(i, skipKnownAhead = false)
@@ -943,7 +968,7 @@ internal class WebModeExtractor(
                     // Submitting is NOT progress: every panel is queued within seconds while Lens is still working,
                     // which filled the bar to ~99% long before any text had been read. Queueing only moves the bar
                     // through the first 10 points; the rest is reported as each Lens reply really arrives (below).
-                    progress("Sending panel ${i + 1}/$total to Google Lens", scanProg.fetching(i + 1))
+                    progress("Reading panel ${i + 1}/$total · ${Engine2Bridge.displayName(wv.context)}", scanProg.fetching(i + 1))
                     val panelScript = ScriptState(script.current)
                     lensOcrFutures[i] = ocrPool!!.submit(java.util.concurrent.Callable {
                         try {
@@ -971,7 +996,7 @@ internal class WebModeExtractor(
                     continue
                 }
                 try {
-                    progress("OCR model / reading text ${i + 1}/$total", 10 + i * 89 / total)
+                    progress("Step 2/3 OCR (${Engine2Bridge.displayName(wv.context)}): panel ${i + 1}/$total", 10 + i * 89 / total)
                     val targeted = !req.forceOcrSrc.isNullOrBlank()
                     // Scope separation is intentional: full-chapter scans use thorough OCR;
                     // only explicitly visible real-time requests use the low-latency fast pass.
@@ -1020,7 +1045,7 @@ internal class WebModeExtractor(
                 for (i in lensOcrFutures.indices) {
                     val future = lensOcrFutures[i] ?: continue
                     submitted++
-                    progress("Google Lens OCR ${collected}/${lensOcrFutures.count { it != null }}", scanProg.reading(collected))
+                    progress("OCR (${Engine2Bridge.displayName(wv.context)}) ${collected}/${lensOcrFutures.count { it != null }}", scanProg.reading(collected))
                     if (!alive()) {
                         future.cancel(true)
                         continue
@@ -1038,7 +1063,7 @@ internal class WebModeExtractor(
                     }
                     val error = attempt.error
                     collected++
-                    progress("Google Lens OCR ${collected}/${lensOcrFutures.count { it != null }}", scanProg.reading(collected))
+                    progress("OCR (${Engine2Bridge.displayName(wv.context)}) ${collected}/${lensOcrFutures.count { it != null }}", scanProg.reading(collected))
                     when (error) {
                         is OcrUnavailableException -> {
                             fail(WebModeError.OCR_MODEL_UNAVAILABLE, error.message ?: WebModeError.OCR_MODEL_UNAVAILABLE.label)
@@ -1544,7 +1569,7 @@ internal class WebModeExtractor(
             val forceStart = SystemClock.elapsedRealtime()
             fellBackToForce = true   // never run the screenshot path twice for one job
             how = "screen"
-            OcrDiag.log("FORCE_BEGIN", "visibleOnly=${req.visibleOnly} engine=${Prefs.get(wv.context, "ocrEngine", "mlkit")}")
+            OcrDiag.log("FORCE_BEGIN", "visibleOnly=${req.visibleOnly} engine=${Engine2Bridge.displayName(wv.context)}")
             // A viewport-only recovery needs chapter metadata, not a full-page inventory. Defer
             // candidate collection until JS_FORCE_INFO so CSS-background panels are not lost to
             // cands()' 1200 ms background-probe throttle between these two calls.
@@ -1580,6 +1605,7 @@ internal class WebModeExtractor(
                 )
             }
             val script = newScript(meta.lang, meta.url)
+            if (modelsMissingFor(script.current)) { failModelsMissing(); return }
             val accs = LinkedHashMap<String, ForceAcc>()
             // In visible-only recovery, collect image candidates exactly once and include CSS
             // backgrounds; full-chapter Force Extract retains its original throttled scan.
@@ -1766,10 +1792,55 @@ internal class WebModeExtractor(
             // Some manga readers render the visible page into canvas/iframe layers, while DOM
             // discovery reports only ads/thumbs or unusable image wrappers. When no trustworthy
             // crop exists, send the captured WebView pixels directly to the selected OCR engine
-            // (Google Lens remains the same engine when selected) instead of returning NO_IMAGES.
+            // instead of returning NO_IMAGES. Engine v2 reads it (see readWholeViewport).
             fun readWholeViewport(): Boolean {
                 if (!alive()) return false
                 val t0 = SystemClock.elapsedRealtime()
+                // Engine v2 reads the whole viewport itself; this path must
+                // never reach Lens/ML Kit behind readSlice's back.
+                if (Engine2Bridge.mode(wv.context, langOf(st.current)) != Engine2Bridge.Mode.MLKIT_EXPLICIT) {
+                    if (modelsMissingFor(st.current)) throw OcrUnavailableException(Engine2Bridge.missingMessage())
+                    val texts0 = ArrayList<String>()
+                    val bubbles0 = ArrayList<WmBubble>()
+                    val outcome = Engine2Bridge.processSlice(
+                        wv.context, bmp, st.current, 0, 1, bmp.width, bmp.height, 0,
+                        SCREEN_OCR_SOURCE, texts0, bubbles0
+                    )
+                    OcrDiag.log("SCREEN_OCR", "engine2 whole-viewport outcome=$outcome bubbles=${bubbles0.size} " +
+                        "ms=${SystemClock.elapsedRealtime() - t0} note=${Engine2Bridge.lastSliceNote}")
+                    if (outcome == Engine2Bridge.SliceOutcome.MODELS_MISSING)
+                        throw OcrUnavailableException(Engine2Bridge.missingMessage())
+                    if (texts0.isEmpty()) return false
+                    val bandPx0 = if (req.visibleOnly)
+                        (150f * wv.context.resources.displayMetrics.density).toInt() else 0
+                    val keep = bubbles0.indices.filter { idx ->
+                        val b = bubbles0[idx]
+                        bandPx0 == 0 || ((b.cy + b.h / 2f) * bmp.height > bandPx0 &&
+                            (b.cy - b.h / 2f) * bmp.height < bmp.height - bandPx0)
+                    }
+                    if (keep.isEmpty()) return false
+                    if (req.visibleOnly) {
+                        accs.clear()
+                        val acc = ForceAcc()
+                        acc.top = 0
+                        acc.texts.addAll(keep.map { texts0[it] })
+                        acc.bubbles.addAll(keep.map { bubbles0[it] })
+                        accs[SCREEN_OCR_SOURCE] = acc
+                    } else {
+                        screenModeOn = true
+                        val freshIdx = keep.filter { idx ->
+                            screenSeen.add(texts0[idx].filter { ch -> ch.isLetterOrDigit() })
+                        }
+                        if (freshIdx.isNotEmpty()) {
+                            val acc = ForceAcc()
+                            acc.top = forceStepNo * 10_000
+                            acc.texts.addAll(freshIdx.map { texts0[it] })
+                            acc.bubbles.addAll(freshIdx.map { bubbles0[it] })
+                            accs[SCREEN_OCR_SOURCE + "#" + forceStepNo] = acc
+                        }
+                    }
+                    return true
+                }
                 val result = try {
                     recognize(bmp, st, fastMode = req.visibleOnly && !req.forceFreshOcr && !req.forceScreenOcr, forceFresh = req.forceFreshOcr || req.forceScreenOcr)
                 } catch (e: OcrUnavailableException) {
@@ -1781,8 +1852,7 @@ internal class WebModeExtractor(
                     return false
                 }
                 // Lens returns whole paragraphs from a precise recogniser: use its lenient filter, not the ML Kit one.
-                val lensOn = (engine as? RoutingOcrEngine)?.usesRemoteTextDetection() == true
-                val noisy: (OcrBlock) -> Boolean = { b -> if (lensOn) OcrPost.isNoiseLens(b) else OcrPost.isNoise(b) }
+                val noisy: (OcrBlock) -> Boolean = { b -> OcrPost.isNoise(b) }
                 val dropOwnBengali = Langs.target(wv.context) == "Bengali"
                 // The WebView pixels still contain the page's own header/footer chrome (site name, "Reading this"
                 // prompts, the app's own overlay). Realtime viewport OCR drops the top/bottom ~150 dp so those
@@ -1803,7 +1873,7 @@ internal class WebModeExtractor(
                     "droppedAsNoise=[${result.blocks.filter { noisy(it) }.take(3).joinToString(" / ") { OcrDiag.snip(it.text, 14) }}] " +
                     "first=[${OcrDiag.snip(blocks.firstOrNull()?.text)}]")
                 if (blocks.isEmpty() || letters < 2) {
-                    Log.w(TAG, "SCREEN_OCR_FALLBACK_EMPTY size=${bmp.width}x${bmp.height} blocks=${blocks.size} letters=$letters route=${Prefs.get(wv.context, "ocrEngine", "mlkit")}")
+                    Log.w(TAG, "SCREEN_OCR_FALLBACK_EMPTY size=${bmp.width}x${bmp.height} blocks=${blocks.size} letters=$letters route=${Engine2Bridge.displayName(wv.context)}")
                     return false
                 }
                 val texts = blocks.map { it.text.trim() }.filter { it.isNotBlank() }
@@ -1827,7 +1897,7 @@ internal class WebModeExtractor(
                         accs[SCREEN_OCR_SOURCE + "#" + forceStepNo] = acc
                     }
                 }
-                Log.i(TAG, "SCREEN_OCR_FALLBACK_OK size=${bmp.width}x${bmp.height} blocks=${blocks.size} letters=$letters route=${Prefs.get(wv.context, "ocrEngine", "mlkit")}")
+                Log.i(TAG, "SCREEN_OCR_FALLBACK_OK size=${bmp.width}x${bmp.height} blocks=${blocks.size} letters=$letters route=${Engine2Bridge.displayName(wv.context)}")
                 return true
             }
 
@@ -1889,14 +1959,9 @@ internal class WebModeExtractor(
             // uploads multiply network latency by the number of panels, so use a bounded concurrent fan-out
             // for Lens only; local ONNX/ML Kit models keep their existing serialized inference gate.
             val routing = engine as? RoutingOcrEngine
-            val useParallelLens = req.visibleOnly &&
-                Prefs.get(wv.context, "ocrEngine", "mlkit") == "lens" &&
-                pending.size > 1 && routing != null &&
-                runCatching {
-                    routing.configure(wv.context)
-                    routing.prepareForConcurrentLens(st.current)
-                    routing.usesRemoteTextDetection()
-                }.getOrDefault(false)
+            // No parallel Lens pool in Scan/Live: crops are read sequentially
+            // through readSlice (Engine v2, or ML Kit if explicitly chosen).
+            val useParallelLens = false
 
             try {
                 if (useParallelLens) {
@@ -2170,6 +2235,9 @@ internal class WebModeExtractor(
          * must never lose text, only skip panels that are certainly empty.
          */
         private fun scanPrefilterSaysEmpty(bytes: ByteArray, st: ScriptState): Boolean {
+            // ML Kit prefilter only when ML Kit was explicitly chosen in the
+            // menu; in Engine v2 mode ML Kit is not called at all.
+            if (Engine2Bridge.mode(wv.context, langOf(st.current)) != Engine2Bridge.Mode.MLKIT_EXPLICIT) return false
             if (!Prefs.bool(wv.context, "scanLocalPrefilter", true)) return false
             var bmp: Bitmap? = null
             return try {
@@ -2184,7 +2252,7 @@ internal class WebModeExtractor(
                     ?: return false
                 val r = (engine as? RoutingOcrEngine)?.recognizeLocalFast(bmp, st.current) ?: return false
                 val empty = r.blocks.none { it.text.count { c -> c.isLetterOrDigit() } >= 2 }
-                if (empty) OcrDiag.log("PREFILTER", "skip Lens: ML Kit found no text on this panel")
+                if (empty) OcrDiag.log("PREFILTER", "skip panel: ML Kit (chosen in menu) found no text")
                 empty
             } catch (_: Throwable) {
                 false
@@ -2240,7 +2308,7 @@ internal class WebModeExtractor(
                 // translation. The bytes here are the real panel pixels either way, which is all the remover needs.
                 val cleanableSrc = src.startsWith("https://", true) || src.startsWith("http://", true) ||
                     src.startsWith("ns-canvas:", true) || src.startsWith("blob:", true)
-                if (!skipClean && crop == null && !Engine2Bridge.enabled(wv.context) && Prefs.bool(wv.context, "wmTextRemoval2", true) && cleanableSrc) {
+                if (!skipClean && crop == null && !Engine2Bridge.engine2Selected(wv.context) && Prefs.bool(wv.context, "wmTextRemoval2", true) && cleanableSrc) {
                     try {
                         // Real-time AND speculative read-ahead use the same low-latency cleaner. MI-GAN remains
                         // available to thorough scan mode, but must not consume CPU/RAM while the reader is scrolling
@@ -2299,7 +2367,10 @@ internal class WebModeExtractor(
                         firstSlice = true, lastSlice = true, x0 = originX, fastMode = false, forceFresh = forceFresh)
                     // The user dragged a frame over this spot: there IS text here. When the normal read found nothing,
                     // read the crop again the hard way (enlarged, contrast-stretched, every recogniser, every script).
-                    if (bubbles.isEmpty() && forceFresh) {
+                    if (bubbles.isEmpty() && forceFresh &&
+                        Engine2Bridge.mode(wv.context, langOf(st.current)) == Engine2Bridge.Mode.MLKIT_EXPLICIT) {
+                        // Manual hard OCR (enlarged ML Kit retries) only when ML
+                        // Kit was explicitly chosen; Engine v2's answer stands.
                         val hard = hardRecognize(cropped, st)
                         if (hard != null) {
                             readSlice(cropped, st, originY, sample, w, h, src, texts, bubbles,
@@ -2319,11 +2390,11 @@ internal class WebModeExtractor(
                     ?: throw DecodeException()
                 try {
                     val sl = WebModeLogic.slices(h)
-                    // Google Lens is a network round trip (~0.7 s) per slice. A tall panel used to pay that once per slice,
-                    // one after the other: send up to three slices at once and process their answers in page order.
+                    // Slices are read sequentially (lensParallelSlices=false below).
                     val router = engine as? RoutingOcrEngine
-                    val lensParallelSlices = sl.size > 1 && !OcrGate.isBackgroundThread() &&
-                        router?.usesRemoteTextDetection() == true
+                    // Slices are read sequentially by Engine v2 (inference is
+                    // serialised in Engine2Bridge); no parallel Lens slices.
+                    val lensParallelSlices = false
                     if (lensParallelSlices) {
                         try { router?.prepareForConcurrentLens(st.current) } catch (_: Throwable) {}
                         val pool = Executors.newFixedThreadPool(3) { r -> Thread(r, "ns-webmode-lens-slice") }
@@ -2384,6 +2455,14 @@ internal class WebModeExtractor(
          * This closes the structural gap where a missed bubble got no second try.
          */
         private fun detectorCropRetry(bmp: Bitmap, st: ScriptState): Pair<List<OcrBlock>, Int> {
+            // Speed guard: up to 24 serial crop OCRs per empty slice made a
+            // whole-chapter scan crawl. Only manual (forceFresh/targeted)
+            // and visible/Live reads may pay for it.
+            val manualOrVisible = req.visibleOnly || req.forceFreshOcr || !req.forceOcrSrc.isNullOrBlank()
+            if (!manualOrVisible) {
+                OcrDiag.log("CROP_RETRY", "skipped in whole-chapter scan (speed guard)")
+                return emptyList<OcrBlock>() to 0
+            }
             if (!BubbleDetector.enabled(wv.context)) return emptyList<OcrBlock>() to 0
             val dets = try { BubbleDetector.detect(wv.context, bmp) } catch (_: Throwable) { null }
                 ?: return emptyList<OcrBlock>() to 0
@@ -2435,35 +2514,40 @@ internal class WebModeExtractor(
             preRecognized: OcrResult? = null, forceFresh: Boolean = false
         ) {
             val tSlice = android.os.SystemClock.elapsedRealtime()
-            // Webtoon Engine v2 (menu switch, off by default): detector crops the
-            // writing, PP-OCR reads the crop, cleaning samples inside the bubble.
-            // On any failure (including a detected region OCR could not read) it
-            // appends nothing and the restored Scan/Live engine below runs.
-            val engine2Lang = when (st.current) {
-                OcrScript.KOREAN -> "ko"; OcrScript.JAPANESE -> "ja"
-                OcrScript.CHINESE -> "zh"; OcrScript.LATIN -> "en"
-            }
-            val engine2Status = Engine2Bridge.statusFor(wv.context, engine2Lang)
-            if (engine2Status.contains("models missing")) {
-                // Never silently run the old path: say what to download and where.
-                progress("OCR: $engine2Status", 0)
-                OcrEngineStatus.toastOnce(wv.context, engine2Status + " (about 55 MB). Old OCR reads meanwhile.")
-            }
-            val outBeforeEngine2 = out.size
-            if (Engine2Bridge.processSlice(
+            // Engine v2 PP-OCR is the Scan/Live OCR. ML Kit below runs ONLY
+            // when the user explicitly chose it in the menu
+            // (NOT_ENGINE2_MODE); every other outcome returns here — partial
+            // and empty reads included — so no slice is ever read twice.
+            // Already recognised upstream (manual hard OCR in ML Kit mode):
+            // do not read the same slice again with Engine v2.
+            if (preRecognized == null) {
+                val outBeforeEngine2 = out.size
+                when (Engine2Bridge.processSlice(
                     wv.context, bmp, st.current, y0, sample, fullW, fullH, x0, src, texts, out
-                )
-            ) {
-                progress("Detector+OCR (Engine v2 PP-OCR): ${out.size - outBeforeEngine2} bubbles read", 0)
-                return
+                )) {
+                    Engine2Bridge.SliceOutcome.HANDLED -> {
+                        val note = Engine2Bridge.lastSliceNote
+                        progress(
+                            "Detector+OCR (Engine v2 PP-OCR): ${out.size - outBeforeEngine2} bubbles read" +
+                                (if (note.isNotBlank()) " · $note" else ""), 0
+                        )
+                        return
+                    }
+                    Engine2Bridge.SliceOutcome.FAILED -> {
+                        progress("OCR: ${Engine2Bridge.lastSliceNote}", 0)
+                        return
+                    }
+                    Engine2Bridge.SliceOutcome.MODELS_MISSING ->
+                        throw OcrUnavailableException(Engine2Bridge.missingMessage())
+                    Engine2Bridge.SliceOutcome.NOT_ENGINE2_MODE -> Unit // ML Kit chosen in menu: chain below
+                }
             }
             val outBefore = out.size
             var groupMs = 0L
             var ocrMs = 0L
             var fitMs = 0L
             var lineCount = 0
-            // Google Lens is a network wait; the bubble detector only needs the bitmap. Run them side by side
-            // instead of one after the other (the detector used to start only after Lens had answered).
+            // ML Kit mode only: bubble detector runs beside OCR instead of after it.
             var detFuture: java.util.concurrent.Future<List<BubbleDetectorCore.Det>?>? = null
             try {
             // Audit raw lines BEFORE joining paragraphs. A merged paragraph rectangle hides skipped
@@ -2506,9 +2590,7 @@ internal class WebModeExtractor(
                 // Bubbles can be visible while whole-slice OCR reads nothing (Lens
                 // empty, small lettering). Retry inside detector boxes before
                 // giving up, and say the counts on the step chip either way.
-                val ocrName = when (Prefs.get(wv.context, "ocrEngine", "mlkit")) {
-                    "lens" -> "Google Lens + ML Kit fallback"; else -> "ML Kit"
-                }
+                val ocrName = Engine2Bridge.displayName(wv.context)
                 val retry = detectorCropRetry(bmp, st)
                 if (retry.first.isEmpty()) {
                     progress("Detector: ${retry.second} boxes · OCR ($ocrName): 0 lines read", 0)
@@ -2519,13 +2601,7 @@ internal class WebModeExtractor(
                 blocks = retry.first
                 lineCount = blocks.size
             }
-            val lensDiag = OcrEngineStatus.currentLensDiagnostic()
-            val lensHttp = Regex("http=(\\d+)").find(lensDiag)?.groupValues?.get(1)
-            val lensBlocks = Regex("blocksAfterNoise=(\\d+)").find(lensDiag)?.groupValues?.get(1)
-            progress(
-                "OCR: ${blocks.size} lines read" +
-                    (if (lensHttp != null) " · Lens HTTP $lensHttp blocks ${lensBlocks ?: "?"}" else ""), 0
-            )
+            progress("OCR (${Engine2Bridge.displayName(wv.context)}): ${blocks.size} lines read", 0)
             val rects = blocks.map { WmBubbleStyle.rectOf(it, bmp.width, bmp.height) }
             val k = sample.toFloat()
             // Optional bubble / lettering detector (one model run per slice; null when not installed/enabled).
@@ -2536,7 +2612,9 @@ internal class WebModeExtractor(
                 if (cachedDets != null) cachedDets
                 else if (earlyDet != null) {
                     // Non-blocking: only take a result that is already finished (thorough scans keep the full wait).
-                    try { if (fastMode) earlyDet.get(9, java.util.concurrent.TimeUnit.SECONDS) else earlyDet.get() } catch (_: Exception) { try { earlyDet.cancel(false) } catch (_: Throwable) {}; null }
+                    // Bounded in every mode: an unbounded detector wait could
+                    // stall a whole scan behind one stuck inference.
+                    try { earlyDet.get(9, java.util.concurrent.TimeUnit.SECONDS) } catch (_: Exception) { try { earlyDet.cancel(false) } catch (_: Throwable) {}; null }
                 } else if (!realtimePriority && Prefs.bool(wv.context, "wmBubbleFit", true)) BubbleDetector.detect(wv.context, bmp, rects) else null
             // `last` is a process-global from the most recent real detection. Show it only when THIS call ran the
             // detector; otherwise it is stale (e.g. realtime skips detection) and printed a misleading 3.5s time.
@@ -2952,7 +3030,7 @@ internal class WebModeExtractor(
                     // Prefer the label stamped on THIS result by the router; the process-global label may belong
                     // to a concurrent route and reported "no text found" for frames that did contain text.
                     val engineLabel = r.engineLabel.ifBlank { OcrEngineStatus.label }
-                        .ifBlank { Prefs.get(wv.context, "ocrEngine", "mlkit") }
+                        .ifBlank { Engine2Bridge.displayName(wv.context) }
                     OcrDiag.log("OCR", "script=${st.current.name} fast=$fastMode img=${bmp.width}x${bmp.height} ms=${SystemClock.elapsedRealtime() - t0} " +
                         "engine=$engineLabel blocks=${r.blocks.size} letters=$letters first=[${OcrDiag.snip(r.blocks.firstOrNull()?.text)}]")
                 }
@@ -3024,29 +3102,23 @@ internal class WebModeExtractor(
         }
 
         private fun recognizeInner(bmp: Bitmap, st: ScriptState, fastMode: Boolean = false, forceFresh: Boolean = false): OcrResult {
+            // Hard guard: this ML Kit chain is reachable ONLY when ML Kit was
+            // explicitly chosen in the menu. In Engine v2 mode, reaching here
+            // is a bug — fail loudly instead of silently reading with ML Kit.
+            when (Engine2Bridge.mode(wv.context, langOf(st.current))) {
+                Engine2Bridge.Mode.MODELS_MISSING ->
+                    throw OcrUnavailableException(Engine2Bridge.missingMessage())
+                Engine2Bridge.Mode.ENGINE2 ->
+                    throw OcrUnavailableException(
+                        "Engine v2 PP-OCR mode: ML Kit/Lens path must not run in Scan/Live")
+                Engine2Bridge.Mode.MLKIT_EXPLICIT -> Unit
+            }
             val routing = engine as? RoutingOcrEngine
             routing?.configure(wv.context)
-            val lensSelected = routing?.usesRemoteTextDetection() == true
             val core = recognizeCore(bmp, st, fastMode, forceFresh)
-            // Lens is a single-pass remote OCR engine, including when it returns no text. Never send
-            // the same image through a second audit request; it only adds another upload/cache encode.
-            if (lensSelected) {
-                // Shonen Jump+ renders manga into CORS-tainted canvases. The viewport screenshot already
-                // contains the whole visible page, while the pixel audit sees artwork/UI edges as uncovered
-                // lettering and previously launched several useless 100x96 Lens requests per scroll.
-                // This OCR runs on ns-webmode. Job.startUrl was captured on the UI thread, so never read WebView.url here.
-                val currentHost = hostOf(startUrl).lowercase().removePrefix("www.")
-                val canvasReader = currentHost == "shonenjumpplus.com" || currentHost.endsWith(".shonenjumpplus.com")
-                val auditOn = Prefs.bool(wv.context, "lensAudit", false) || scanAccurate || forceFresh
-                if (canvasReader || !auditOn || core.blocks.isEmpty() && fastMode) return core
-                return try { OcrRescan.augmentRemote(engine, bmp, core, st.current, if (fastMode) 2200L else 3500L) }
-                catch (_: Exception) { core } catch (_: OutOfMemoryError) { core }
-            }
             // Real-time/visible reading must return promptly. The optional uncovered-ink audit can
             // launch several additional recognizer calls per slice; the thorough chapter scan keeps it.
             if (fastMode || !Prefs.bool(wv.context, "ocrRescan", true)) return core
-            // Lens already read the whole panel; skip the extra network-backed rescan when it returned text.
-            if (routing?.lastRouteUsedLens() == true) return core
             return try {
                 OcrRescan.augment(wv.context, engine, bmp, core, st.current, fastMode)
             } catch (_: Exception) {
@@ -3057,15 +3129,7 @@ internal class WebModeExtractor(
         }
 
         private fun recognizeCore(bmp: Bitmap, st: ScriptState, fastMode: Boolean = false, forceFresh: Boolean = false): OcrResult {
-            // Google Lens auto-detects the text language and returns the layout/geometry in one response.
-            // Do exactly one remote OCR pass. The generic sparse-result retry and language-fallback logic
-            // below is for local recognisers; here it merely re-encodes/re-uploads the same bitmap.
-            if ((engine as? RoutingOcrEngine)?.usesRemoteTextDetection() == true) {
-                val lensResult = if (forceFresh) (engine as? RoutingOcrEngine)?.recognizeFresh(bmp, st.current, fastMode) ?: engine.recognize(bmp, st.current)
-                    else if (fastMode) engine.recognizeFast(bmp, st.current) else engine.recognize(bmp, st.current)
-                if (lensResult.text.count { it.isLetterOrDigit() } >= 2) st.locked = true
-                return lensResult
-            }
+            // ML Kit only (explicit menu choice; recognizeInner guards this).
             // Real-time (fastMode) uses the light local path; thorough chapter scans may use more views.
             val first = if (fastMode) engine.recognizeFast(bmp, st.current)
             else if (st.current == OcrScript.LATIN) engine.recognize(bmp, st.current)

@@ -49,12 +49,20 @@ class WebtoonEngine2(context: Context) {
     data class PageResult(
         val regions: List<Engine2Region>,
         val cleaned: Bitmap,
+        /** False when cleaning was deferred: [cleaned] is the original page, do not store it as cleaned. */
+        val cleanedReady: Boolean = true,
     )
 
-    fun processPage(page: Bitmap, lang: String): PageResult {
+    /**
+     * [clean]=false defers BubbleCleaner diffusion inpaint out of the
+     * scan/extract path (it ran per slice and dominated screen time);
+     * background colours are still sampled for the placement cover boxes.
+     */
+    fun processPage(page: Bitmap, lang: String, clean: Boolean = true): PageResult {
         val dets = detector.detect(page)
         val regions = Engine2Core.pairRegions(dets)
-        val (cleaned, cleanResults) = BubbleCleaner.cleanPage(page, regions)
+        val (cleaned, cleanResults) = if (clean) BubbleCleaner.cleanPage(page, regions)
+            else page to BubbleCleaner.sampleOnly(page, regions)
         val out = regions.mapIndexed { i, region ->
             // Proportional expand (12% of box size, min 8px): a fixed 8px
             // clipped edge glyphs on large bubbles.
@@ -99,7 +107,7 @@ class WebtoonEngine2(context: Context) {
                 score = region.score,
             )
         }
-        return PageResult(out, cleaned)
+        return PageResult(out, cleaned, cleanedReady = clean)
     }
 
     /**

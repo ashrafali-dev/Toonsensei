@@ -1270,7 +1270,9 @@ class MainActivity : Activity() {
     // it waits until the viewport OCR has gone quiet (and the chatbot is free).
     // Menu "Realtime batching": 0 Small (fastest first text) .. 3 Max (fewest requests). Default 2 = Big.
     private fun rtBatchLevel(): Int = (Prefs.get(this, "rtBatchLevel", "2").toIntOrNull() ?: 2).coerceIn(0, 3)
-    private fun lensRealtimeFastPath(): Boolean = Prefs.get(this, "ocrEngine", "mlkit") == "lens"
+    // No Lens fast path in Live any more: Engine v2 PP-OCR (or ML Kit if
+    // explicitly chosen) uses the normal realtime batching timings.
+    private fun lensRealtimeFastPath(): Boolean = false
     // Lens already returns all detected text in one remote OCR response; do not hold that result
     // behind ML-Kit-oriented multi-bubble/idle batching. Keep just a tiny window to join nearby SFX.
     private val rtVisibleOcrBatchMin: Int get() = if (lensRealtimeFastPath()) 2 else intArrayOf(2, 4, 8, 12)[rtBatchLevel()]
@@ -1303,7 +1305,7 @@ class MainActivity : Activity() {
     private val REALTIME_AHEAD_MIN_BUBBLES: Int get() = if (lensRealtimeFastPath()) 4 else intArrayOf(5, 10, 20, 30)[rtBatchLevel()]
     // Never wait for the whole read-ahead OCR pass: send on a short one-shot timer after
     // the first usable panel arrives. Panels completed during that window are batched together.
-    // Lens gets a short collection window so its completed OCR does not inherit ML Kit batch latency.
+    // Collection window before a read-ahead batch is sent.
     private val REALTIME_AHEAD_COLLECT_FLUSH_MS: Long get() = if (lensRealtimeFastPath()) 450L else longArrayOf(2000L, 3500L, 6000L, 9000L)[rtBatchLevel()]
 
     private fun startAheadOcr() {
@@ -2337,6 +2339,8 @@ one-word translation. Each marker must stay faithful to its own ${Langs.source(t
     private var deepSeekPendingSince = 0L
     private var deepSeekPollUrl = ""
     private var deepSeekPollBusy = false
+    /** Last time the Live poll actually ran; the 450 ms ticker self-heals if it dies. */
+    @Volatile private var deepSeekPollLastRunAtMs = 0L
     // Consecutive OCR failures on this page; drives retry back-off so a broken site cannot loop forever.
     private var deepSeekFailStreak = 0
     private var activityPausedAtMs = 0L
@@ -2351,8 +2355,25 @@ one-word translation. Each marker must stay faithful to its own ${Langs.source(t
     private var deepSeekStallBlockedSignature = ""
     private val deepSeekVisiblePoll = object : Runnable {
         override fun run() {
+            deepSeekPollLastRunAtMs = android.os.SystemClock.elapsedRealtime()
+            // Watchdog stays armed while Live is on: if anything below throws
+            // or a callback is lost, this re-arms the loop instead of the
+            // poll dying silently while the chip still says "watching".
+            handler.removeCallbacks(deepSeekPollWatchdog)
+            handler.postDelayed(deepSeekPollWatchdog, 7000L)
+            try {
+                runPoll()
+            } catch (t: Throwable) {
+                Log.w("NovelStudioOCR", "Live poll crashed; watchdog will re-arm: ${t.javaClass.simpleName}")
+                handler.removeCallbacks(this)
+                handler.postDelayed(this, 1000L)
+            }
+        }
+
+        private fun runPoll() {
             if (!DeepSeekRealtimeTranslation.isEnabled(this@MainActivity) || !webModeOn() || !Prefs.bool(this@MainActivity, "rtAutoOcrEnabled", true)) {
                 deepSeekPollBusy = false
+                handler.removeCallbacks(deepSeekPollWatchdog)
                 return
             }
             if (rtPausedForReOcr) { handler.postDelayed(this, 250L); return }
@@ -2461,7 +2482,12 @@ function imageSrc(e){
 function add(kind,s,r,extra){
  s=absolute(s);if(!s||blockedTracker(s)||seen[kind+':'+s])return;
  seen[kind+':'+s]=1;
- v.push(kind+':'+s+'@'+Math.round(r.width)+'x'+Math.round(r.height)+(extra||''));
+ // Position is part of the signature: scrolling inside one long image
+ // brings new bubbles into view while src/size stay identical, and the
+ // poll must see that as a change. Quantized to thirds of the viewport
+ // so tiny scroll jitter does not retrigger OCR.
+ var qy=vh>0?Math.round(r.top/(vh/3)):0,qx=vw>0?Math.round(r.left/(vw/3)):0;
+ v.push(kind+':'+s+'@'+Math.round(r.width)+'x'+Math.round(r.height)+'#'+qx+','+qy+(extra||''));
 }
 var imgs=document.images||[];
 for(var i=0;i<imgs.length;i++){
@@ -2528,7 +2554,7 @@ if(hasLargeImage||v.length>=2){
   while((m=re.exec(bg))!==null){
    var u=absolute(m[1]);if(!u||!good(u)||bgSeen[u])continue;
    bgSeen[u]=1;
-   bgv.push('BG:'+u+'@'+Math.round(br.width)+'x'+Math.round(br.height));
+   bgv.push('BG:'+u+'@'+Math.round(br.width)+'x'+Math.round(br.height)+'#'+(vw>0?Math.round(br.left/(vw/3)):0)+','+(vh>0?Math.round(br.top/(vh/3)):0));
   }
  }
  window.__nsRtBgSignature=bgv.join('|');
@@ -2551,6 +2577,8 @@ return t.length>=40?'TXT:'+t:'';
             handler.postDelayed(this, 6000L)
             novelWv.evaluateJavascript(js) { raw ->
                 if (probeSeq != deepSeekPollEvalSeq) return@evaluateJavascript
+                // Watchdog deliberately NOT removed: if this callback throws,
+                // it re-arms the poll instead of Live dying silently.
                 handler.removeCallbacks(this)
                 deepSeekProbeInFlight = false
                 deepSeekProbeStartedAtMs = 0L
@@ -2623,6 +2651,26 @@ return t.length>=40?'TXT:'+t:'';
             }
         }
     }
+    /** Re-arms the Live poll if it stopped running while Live+auto are on. */
+    private val deepSeekPollWatchdog = object : Runnable {
+        override fun run() {
+            if (!DeepSeekRealtimeTranslation.isEnabled(this@MainActivity) || !webModeOn() ||
+                !Prefs.bool(this@MainActivity, "rtAutoOcrEnabled", true)) {
+                deepSeekPollBusy = false
+                return
+            }
+            val staleMs = android.os.SystemClock.elapsedRealtime() - deepSeekPollLastRunAtMs
+            if (deepSeekPollLastRunAtMs == 0L || staleMs >= 7000L) {
+                Log.w("NovelStudioOCR", "Live poll watchdog: poll stale ${staleMs}ms, re-arming")
+                deepSeekProbeInFlight = false
+                deepSeekPollEvalSeq++
+                handler.removeCallbacks(deepSeekVisiblePoll)
+                handler.postDelayed(deepSeekVisiblePoll, 200L)
+            }
+            handler.removeCallbacks(this)
+            handler.postDelayed(this, 7000L)
+        }
+    }
     private val prefetchKeys = mutableSetOf<String>()
     private val prefetchGeneratedKeys = mutableSetOf<String>()
     private val prefetchedTranslationIds = mutableMapOf<String, Long>()
@@ -2662,9 +2710,17 @@ return t.length>=40?'TXT:'+t:'';
         // Live diagnostic: one plain step line so a stall shows WHERE it stopped:
         // 1 finding panels -> 2 detector+OCR -> 3 waiting for chatbot ->
         // 4 chatbot translating -> 5 placing bubbles. Idle = watching the page.
-        if (DeepSeekRealtimeTranslation.isEnabled(this) && webModeOn()) {
+        if (DeepSeekRealtimeTranslation.isEnabled(this)) {
             val stageNow = webModeStage.lowercase()
+            val pollStaleMs = if (deepSeekPollLastRunAtMs == 0L) Long.MAX_VALUE
+                else android.os.SystemClock.elapsedRealtime() - deepSeekPollLastRunAtMs
             val step = when {
+                !webModeOn() -> "Live: Web Mode off — turn Web Mode on"
+                !Prefs.bool(this, "rtAutoOcrEnabled", true) ->
+                    "Live: manual — auto OCR off, tap Extract/bubble"
+                pollStaleMs >= 9000L && webModeHandle == null && aheadOcrHandle == null ->
+                    "Live: not watching — restarting watcher…"
+                
                 activePlacementIds.isNotEmpty() -> "Live 5/5: placing translated bubbles"
                 running?.let { isDeepSeekLivePanel(it) } == true -> "Live 4/5: chatbot translating"
                 queue.isNotEmpty() -> "Live 3/5: waiting for the chatbot"
@@ -2673,7 +2729,7 @@ return t.length>=40?'TXT:'+t:'';
                 webModeHandle != null -> "Live 2/5: detector + OCR reading bubbles" +
                     (if (webModeStage.isNotBlank()) " (" + webModeStage + ")" else "")
                 aheadOcrHandle != null -> "Live: reading ahead panels"
-                else -> "Live: watching page - scroll to a panel"
+                else -> "Live: watching page - scroll to a panel · " + chipRuntimeSnapshot.ocrEngine
             }
             statuses.add(ActivityDotStatus("live-step", 0xFF8AB4F8.toInt(), step, blinking = false))
         }
@@ -2838,6 +2894,12 @@ return t.length>=40?'TXT:'+t:'';
                 }
                 color = 0xFF8AB4F8.toInt()
             }
+            keys.contains("live-step") -> {
+                // Watching / manual / Web Mode off / watcher restarting: say
+                // which one it really is instead of hiding the chip.
+                text = statuses.firstOrNull { it.key == "live-step" }?.label
+                color = 0xFF8AB4F8.toInt()
+            }
             else -> { text = null; color = 0 }
         }
         if (text != null) {
@@ -2872,8 +2934,8 @@ return t.length>=40?'TXT:'+t:'';
     private val chipStatusRefreshPending = java.util.concurrent.atomic.AtomicBoolean(false)
     @Volatile private var chipStatusUpdatedAtMs = 0L
     @Volatile private var chipRuntimeSnapshot = ChipRuntimeSnapshot(
-        detail = "OCR ML Kit · Detector checking · AI painter checking",
-        ocrEngine = "ML Kit",
+        detail = "OCR Engine v2 PP-OCR · Detector checking · AI painter checking",
+        ocrEngine = "Engine v2 PP-OCR",
         webModeEnabled = false,
         contextFlags = "runtime status loading"
     )
@@ -2941,6 +3003,14 @@ return t.length>=40?'TXT:'+t:'';
 
     private val scanIndicatorRunnable = object : Runnable {
         override fun run() {
+            // Self-heal: Live on + auto on + poll dead = re-arm it here,
+            // within one 450 ms tick, without waiting for a scroll or tap.
+            if (DeepSeekRealtimeTranslation.isEnabled(this@MainActivity) && webModeOn() &&
+                Prefs.bool(this@MainActivity, "rtAutoOcrEnabled", true) &&
+                (deepSeekPollLastRunAtMs == 0L ||
+                    android.os.SystemClock.elapsedRealtime() - deepSeekPollLastRunAtMs >= 9000L)) {
+                scheduleDeepSeekAutoTranslation(novelWv.url.orEmpty())
+            }
             if (::scanDot.isInitialized) {
                 val statuses = activityDotStatuses()
                 val statusKeys = statuses.joinToString("|") { it.key }
@@ -2957,7 +3027,8 @@ return t.length>=40?'TXT:'+t:'';
                     indicatorCycleAtMs = now
                 }
                 val status = statuses[indicatorCycleIndex.coerceIn(0, statuses.lastIndex)]
-                val jobBusy = statuses.any { it.key != "idle" }
+                // live-step alone = watching/manual/off: not busy work, do not hold keep-alive for it.
+                val jobBusy = statuses.any { it.key != "idle" && it.key != "live-step" }
                 // Keep chatbot timers alive while any OCR, queue, translation, placement or prefetch work exists.
                 ScanKeepAlive.sync(this@MainActivity, jobBusy)
                 if (jobBusy) {
@@ -3927,6 +3998,13 @@ return t.length>=40?'TXT:'+t:'';
             val tNow = android.os.SystemClock.elapsedRealtime()
             novelActivityAtMs = tNow
             ScrollGate.onScroll(tNow, scrollY, novelWv.height)
+            // Scrolling is exactly when Live must notice new bubbles: if the
+            // poll died, wake it now instead of waiting for the watchdog.
+            if (DeepSeekRealtimeTranslation.isEnabled(this@MainActivity) && webModeOn() &&
+                Prefs.bool(this@MainActivity, "rtAutoOcrEnabled", true) &&
+                (deepSeekPollLastRunAtMs == 0L || tNow - deepSeekPollLastRunAtMs >= 3000L)) {
+                scheduleDeepSeekAutoTranslation(novelWv.url.orEmpty())
+            }
         }
         novelWv.setOnTouchListener { view, event ->
             activeWv = novelWv
@@ -5823,13 +5901,32 @@ return t.length>=40?'TXT:'+t:'';
         }
     }
 
-    /** Same work the menu's "AI Real-time Translation" row did when turning it on. */
+    /**
+     * Same work the menu's "AI Real-time Translation" row did when turning
+     * it on. Also the self-heal entry: tapping Live again while it is
+     * already on re-runs this, clearing any stuck poll state (a saved
+     * rtAutoOcrEnabled=false, a wedged deepSeekPollBusy, a stale signature)
+     * instead of leaving a dead poll behind a "watching" chip.
+     */
     private fun enableRealtimeMode() {
         DeepSeekRealtimeTranslation.enable(this)
+        Prefs.putBool(this, "rtAutoOcrEnabled", true)
+        deepSeekPollBusy = false
+        deepSeekProbeInFlight = false
+        deepSeekProbeStartedAtMs = 0L
+        deepSeekPollEvalSeq++
+        deepSeekVisibleSignature = ""
+        deepSeekPendingSig = ""
+        deepSeekPendingSince = 0L
+        deepSeekLastOcrAtMs = 0L
+        deepSeekPollLastRunAtMs = 0L
+        handler.removeCallbacks(deepSeekVisiblePoll)
+        handler.removeCallbacks(deepSeekPollWatchdog)
         syncToonBars()
         chatWv.onResume()
         chatWv.resumeTimers()
         scheduleDeepSeekAutoTranslation(novelWv.url.orEmpty())
+        updateProgressUi()
     }
 
     /** Toggle auto page/panel detection separately from the overall Real-time reading mode. */
@@ -5916,7 +6013,12 @@ return t.length>=40?'TXT:'+t:'';
     }
 
     private fun setReadMode(target: ReadMode) {
-        if (currentReadMode() == target) return
+        if (currentReadMode() == target) {
+            // Tapping Live again is the user's "wake up" gesture: re-arm the
+            // poll even though the mode did not change.
+            if (target == ReadMode.REALTIME) enableRealtimeMode()
+            return
+        }
         when (target) {
             ReadMode.REALTIME -> enableRealtimeMode()
             ReadMode.SCAN -> {
@@ -6080,30 +6182,31 @@ return t.length>=40?'TXT:'+t:'';
     private fun menuOcrModelsLabel(): String =
         "🧠 OCR Engine: " + currentOcrEngineLabel() + "\nLast actually used: " + lastActuallyUsedOcrEngine()
 
-    private fun shortOcrEngineName(): String = when (Prefs.get(this, "ocrEngine", "mlkit")) {
-        "lens" -> "Lens"
-        else -> "ML Kit"
-    }
+    /** Real OCR name for the chip: what will actually read, not a stale preference. */
+    private fun shortOcrEngineName(): String = Engine2Bridge.displayName(this)
 
-    private fun currentOcrEngineLabel(): String = when (Prefs.get(this, "ocrEngine", "mlkit")) {
-        "lens" -> "Google Lens (online)"
-        else -> "ML Kit · Default"
+    private fun currentOcrEngineLabel(): String = when (Engine2Bridge.modeAnyLang(this)) {
+        Engine2Bridge.Mode.ENGINE2 -> "Engine v2 PP-OCR"
+        Engine2Bridge.Mode.MLKIT_EXPLICIT -> "ML Kit (chosen in menu)"
+        Engine2Bridge.Mode.MODELS_MISSING -> "Engine v2 PP-OCR (models missing — download in ADVANCED → WEBTOON TOOLS)"
     }
 
     private fun chooseOcrEngine() {
-        val keys = arrayOf("mlkit", "lens")
+        // Only two choices exist. Google Lens is not offered in Scan/Live.
+        val keys = arrayOf("engine2", "mlkit")
         val labels = arrayOf(
-            "ML Kit — Default (on-device, works offline)",
-            "Google Lens — online; reads text and layout from the image (falls back to ML Kit if it fails)"
+            "Engine v2 PP-OCR — default for Scan/Live (on-device detector + OCR)",
+            "ML Kit — only if you choose it here (on-device, works offline)"
         )
-        val selected = keys.indexOf(Prefs.get(this, "ocrEngine", "mlkit")).coerceAtLeast(0)
+        Engine2Bridge.migrateOnce(this)
+        val selected = keys.indexOf(Prefs.get(this, "ocrEngine", "engine2")).coerceAtLeast(0)
         AlertDialog.Builder(this)
             .setTitle("OCR Engine")
             .setSingleChoiceItems(labels, selected) { dialog, which ->
-                Prefs.put(this, "ocrEngine", keys[which])
+                Engine2Bridge.setEnabled(this, keys[which] == "engine2")
                 dialog.dismiss()
-                toast("OCR engine: " + labels[which].substringBefore(" — ") +
-                    (if (keys[which] == "lens") ". Needs internet; the pictures being read are uploaded to Google." else "."))
+                toast("OCR engine: " + labels[which].substringBefore(" — ") + ".")
+                refreshChipRuntimeSnapshot(force = true)
             }
             .setNegativeButton("Cancel", null)
             .show()
@@ -6113,13 +6216,13 @@ return t.length>=40?'TXT:'+t:'';
         val labels = ArrayList<String>()
         labels.add("⚙️ Selected engine: " + currentOcrEngineLabel() +
             "\n✅ Last foreground OCR: " + lastActuallyUsedOcrEngine() +
-            "\nGoogle Lens and ML Kit run independently; read-ahead results do not replace the visible scan status.")
+            "\nScan/Live uses Engine v2 PP-OCR only; ML Kit runs only if you choose it here. Google Lens is not used.")
         val detectorIndex = labels.size
         labels.add(detectorRowLabel())
         val inpaintIndex = labels.size
         labels.add(inpaintRowLabel())
         val lensDiagnosticIndex = labels.size
-        labels.add("🧪 Google Lens diagnostic — tap to copy\n" +
+        labels.add("🧪 OCR diagnostic — tap to copy\n" +
             OcrEngineStatus.lastLensDiagnostic.take(220))
         val runtimeErrorIndex = labels.size
         labels.add("⚠️ Last OCR runtime issue — tap to copy\n" +
@@ -6129,7 +6232,7 @@ return t.length>=40?'TXT:'+t:'';
             when (i) {
                 lensDiagnosticIndex -> {
                     copy(OcrEngineStatus.lastLensDiagnostic)
-                    toast("✅ Lens diagnostic copied. Paste it here.")
+                    toast("✅ OCR diagnostic copied. Paste it here.")
                 }
                 runtimeErrorIndex -> {
                     if (OcrEngineStatus.lastError.isNotBlank()) {
@@ -7454,14 +7557,23 @@ return t.length>=40?'TXT:'+t:'';
         val host = Uri.parse(url).host.orEmpty().lowercase()
         if (host.isBlank() || host.contains("deepseek.com") || host.contains("chatgpt.com") ||
             host.contains("gemini.google.com") || host.contains("claude.ai") || host.contains("grok.com")) return
-        if (deepSeekPollBusy) return
+        // Always re-arm: a stuck deepSeekPollBusy must never block restarting
+        // the poll (that was a dead-Live cause). removeCallbacks prevents
+        // duplicate loops.
+        val urlChanged = cleanUrl(url) != cleanUrl(deepSeekPollUrl)
         deepSeekPollBusy = true
         deepSeekPollUrl = url
-        deepSeekVisibleSignature = ""
-        deepSeekLastOcrAtMs = 0L
-        deepSeekNoImageTriedUrl = ""
+        if (urlChanged) {
+            deepSeekVisibleSignature = ""
+            deepSeekPendingSig = ""
+            deepSeekPendingSince = 0L
+            deepSeekLastOcrAtMs = 0L
+            deepSeekNoImageTriedUrl = ""
+        }
         handler.removeCallbacks(deepSeekVisiblePoll)
         handler.postDelayed(deepSeekVisiblePoll, 250L)
+        handler.removeCallbacks(deepSeekPollWatchdog)
+        handler.postDelayed(deepSeekPollWatchdog, 7000L)
         handler.removeCallbacks(overlayGuard)
         handler.postDelayed(overlayGuard, 1500L)
     }
@@ -11425,30 +11537,40 @@ ${rows.take(220).joinToString("\n")}
         b.show()
     }
 
-    private fun menuEngine2Label(): String =
-        (if (Engine2Bridge.enabled(this)) "✅" else "⬜") + " 🆕 Webtoon Engine v2 (test)"
+    private fun menuEngine2Label(): String = when (Engine2Bridge.modeAnyLang(this)) {
+        Engine2Bridge.Mode.ENGINE2 -> "✅ Engine v2 PP-OCR (Scan/Live OCR)"
+        Engine2Bridge.Mode.MLKIT_EXPLICIT -> "⬜ Engine v2 PP-OCR — ML Kit chosen in menu"
+        Engine2Bridge.Mode.MODELS_MISSING -> "⚠️ Engine v2 PP-OCR — models missing, tap to download"
+    }
 
-    /** Engine v2 switch + model download. Old engine stays the fallback. */
+    /** Engine v2 choice + model download. No silent fallback exists. */
     private fun engine2Dialog() {
-        val on = Engine2Bridge.enabled(this)
+        val mode = Engine2Bridge.modeAnyLang(this)
+        val on = mode != Engine2Bridge.Mode.MLKIT_EXPLICIT
         val ready = Engine2Bridge.allModelsReady(this)
         val b = AlertDialog.Builder(this)
-            .setTitle("🆕 Webtoon Engine v2 (test)")
+            .setTitle("Engine v2 PP-OCR")
             .setMessage(
-                "New bubble detector + PP-OCR engine for Scan/Live. " +
+                "Bubble detector + Engine v2 PP-OCR for Scan/Live. " +
                     "Translation still goes through your chatbot website.\n\n" +
-                    "State: " + (if (on) "ON" else "OFF (old engine)") + "\n" +
+                    "State: " + when (mode) {
+                        Engine2Bridge.Mode.ENGINE2 -> "ON — Scan/Live reads with Engine v2 PP-OCR"
+                        Engine2Bridge.Mode.MLKIT_EXPLICIT -> "ML Kit chosen in menu — Engine v2 not used"
+                        Engine2Bridge.Mode.MODELS_MISSING ->
+                            "Selected, but models missing — Scan/Live will stop and say so. " +
+                                "Google Lens / ML Kit will NOT be used instead."
+                    } + "\n" +
                     "Models: " + Engine2Bridge.statusLine(this) +
                     (if (ready) "" else "\nDownload is about 55 MB total (all languages).")
             )
         if (!ready && !Engine2Bridge.isDownloading()) {
             b.setPositiveButton("Download models (≈55 MB)") { _, _ ->
-                toast("⬇️ Engine v2 models downloading…")
+                toast("⬇️ Engine v2 PP-OCR models downloading…")
                 Engine2Bridge.downloadAll(this, { msg -> runOnUiThread { toast(msg) } }, { err ->
                     runOnUiThread {
                         if (err == null) {
                             Engine2Bridge.setEnabled(this, true)
-                            toast("✅ Engine v2 models ready — engine ON. Open a webtoon chapter and Scan/Live.")
+                            toast("✅ Engine v2 PP-OCR models ready. Open a webtoon chapter and Scan/Live.")
                         } else {
                             toast("❌ Engine v2: $err")
                         }
@@ -11456,9 +11578,11 @@ ${rows.take(220).joinToString("\n")}
                 })
             }
         } else if (ready) {
-            b.setPositiveButton(if (on) "Turn OFF (old engine)" else "Turn ON") { _, _ ->
+            b.setPositiveButton(if (on) "Use ML Kit instead (menu choice)" else "Use Engine v2 PP-OCR") { _, _ ->
                 Engine2Bridge.setEnabled(this, !on)
-                toast(if (!on) "🆕 Engine v2 ON — next Scan/Live uses it" else "Engine v2 OFF — old engine")
+                toast(if (!on) "Engine v2 PP-OCR — next Scan/Live uses it"
+                      else "ML Kit chosen in menu — next Scan/Live uses ML Kit")
+                refreshChipRuntimeSnapshot(force = true)
             }
         }
         b.setNegativeButton("Close", null)

@@ -12,33 +12,77 @@ import kotlin.math.abs
  * Bridge between Webtoon Engine v2 (engine2 package) and the existing
  * Scan/Live pipeline.
  *
- * Engine v2 is the PRIMARY OCR once its models are downloaded: with no
- * explicit user choice (pref "wmEngine2" never saved) it is ON whenever the
- * models are on the phone. An explicit menu OFF is respected. When the
- * models are missing the caller must say so plainly (see statusFor) instead
- * of silently running the old Lens/ML Kit path. WebModeExtractor.readSlice hands
- * each panel slice to engine2 instead of the old OCR/grouping/style chain:
- * detector finds bubble+text, crops go to PP-OCR, cleaning uses the bubble's
- * own interior colour (the black-background bug cannot recur). The output is
- * the same WmBubble list the writer/layout store already consume, so
- * translation (chatbot website) and placement are untouched. Any failure
- * returns false and the old engine handles the slice — it stays the fallback.
+ * ONE decision lives here (Ashraf's rule): Scan/Live OCR is Engine v2 PP-OCR
+ * only. ML Kit runs only when the user explicitly chose it in the menu
+ * (ocrEngine="mlkit"). Google Lens is never called from Scan/Live. If the
+ * Engine v2 models are missing, scanning stops BEFORE it starts with a
+ * message naming the download path — it never silently falls back.
+ * WebModeExtractor.readSlice hands each panel slice to engine2: detector
+ * finds bubble+text, crops go to PP-OCR. The output is the same WmBubble
+ * list the writer/layout store already consume, so translation (chatbot
+ * website) and placement are untouched. A partial read keeps the bubbles
+ * that were read; a failure is reported, never re-read by an old engine.
  */
 internal object Engine2Bridge {
 
     const val PREF = "wmEngine2"
+    private const val MIGRATED_PREF = "ocrEngineEngine2Only"
+
+    /** The single OCR decision for Scan/Live. */
+    enum class Mode { ENGINE2, MLKIT_EXPLICIT, MODELS_MISSING }
+
+    /** What processSlice did with one slice; callers must not guess. */
+    enum class SliceOutcome { HANDLED, FAILED, MODELS_MISSING, NOT_ENGINE2_MODE }
+
+    /** Plain note about the last slice (partial counts, failure reason) for the step chip. */
+    @Volatile var lastSliceNote: String = ""
+        private set
 
     /**
-     * Explicit menu choice wins. With no saved choice, Engine v2 is ON as
-     * soon as a usable model set is downloaded — it is the primary OCR,
-     * not a hidden test switch.
+     * One-time migration: old saved choices (ocrEngine="lens", the wmEngine2
+     * on/off switch) are discarded so they cannot fight each other. After
+     * this, ocrEngine is "engine2" unless the user explicitly picks ML Kit
+     * in the menu from now on.
      */
-    fun enabled(context: Context): Boolean =
-        if (Prefs.has(context, PREF)) Prefs.bool(context, PREF, false)
-        else anyModelsReady(context)
+    fun migrateOnce(context: Context) {
+        if (Prefs.bool(context, MIGRATED_PREF, false)) return
+        Prefs.put(context, "ocrEngine", "engine2")
+        Prefs.putBool(context, PREF, true)
+        Prefs.putBool(context, MIGRATED_PREF, true)
+    }
 
-    /** True when the user never touched the switch (so missing models must be announced, not hidden). */
-    fun noExplicitChoice(context: Context): Boolean = !Prefs.has(context, PREF)
+    /** Engine v2 is selected unless ML Kit was explicitly chosen in the menu. */
+    fun engine2Selected(context: Context): Boolean {
+        migrateOnce(context)
+        return Prefs.get(context, "ocrEngine", "engine2") != "mlkit"
+    }
+
+    fun mode(context: Context, lang: String): Mode = when {
+        !engine2Selected(context) -> Mode.MLKIT_EXPLICIT
+        modelsReady(context, lang) -> Mode.ENGINE2
+        else -> Mode.MODELS_MISSING
+    }
+
+    /** Mode when the language is not known yet (menu/chip): any recognizer counts. */
+    fun modeAnyLang(context: Context): Mode = when {
+        !engine2Selected(context) -> Mode.MLKIT_EXPLICIT
+        anyModelsReady(context) -> Mode.ENGINE2
+        else -> Mode.MODELS_MISSING
+    }
+
+    /** True only when Engine v2 will actually read (selected AND models present). */
+    fun enabled(context: Context): Boolean = modeAnyLang(context) == Mode.ENGINE2
+
+    fun missingMessage(): String =
+        "Engine v2 PP-OCR models missing — download in Menu → ADVANCED → WEBTOON TOOLS → " +
+            "Webtoon Engine v2 (about 55 MB). Scan stopped. Google Lens / ML Kit will NOT be used instead."
+
+    /** Short real name of the OCR that will read, for menu and chip. */
+    fun displayName(context: Context): String = when (modeAnyLang(context)) {
+        Mode.ENGINE2 -> "Engine v2 PP-OCR"
+        Mode.MLKIT_EXPLICIT -> "ML Kit (chosen in menu)"
+        Mode.MODELS_MISSING -> "Engine v2 PP-OCR (models missing)"
+    }
 
     /** Detector + line detector + at least one recognizer on the phone. */
     fun anyModelsReady(context: Context): Boolean =
@@ -48,14 +92,18 @@ internal object Engine2Bridge {
                 Engine2Models.isReady(context, Engine2Models.REC_CJK))
 
     /** One plain line for the step chip: which OCR will read, or exactly what to download and where. */
-    fun statusFor(context: Context, lang: String): String = when {
-        !enabled(context) && Prefs.has(context, PREF) ->
-            "Engine v2 OFF in menu — old OCR"
-        modelsReady(context, lang) -> "Engine v2 PP-OCR"
-        else -> "Engine v2 models missing — download in Menu → ADVANCED → WEBTOON TOOLS → Webtoon Engine v2"
+    fun statusFor(context: Context, lang: String): String = when (mode(context, lang)) {
+        Mode.ENGINE2 -> "Engine v2 PP-OCR"
+        Mode.MLKIT_EXPLICIT -> "ML Kit (chosen in menu)"
+        Mode.MODELS_MISSING -> missingMessage()
     }
 
-    fun setEnabled(context: Context, on: Boolean) = Prefs.putBool(context, PREF, on)
+    /** Menu choice: Engine v2 (default) or ML Kit explicitly. There is no Lens choice. */
+    fun setEnabled(context: Context, on: Boolean) {
+        migrateOnce(context)
+        Prefs.put(context, "ocrEngine", if (on) "engine2" else "mlkit")
+        Prefs.putBool(context, PREF, on)
+    }
 
     /** Models needed for a language: detector + line detector + recognizer. */
     fun neededModels(lang: String): List<Engine2Models.ModelFile> = listOf(
@@ -120,9 +168,12 @@ internal object Engine2Bridge {
      * Run engine2 on one panel slice. Coordinates follow readSlice's contract:
      * [bmp] is the slice decoded with [sample] downsampling, its top-left sits
      * at ([x0], [y0]) in the full [fullW]x[fullH] image. Appends to [texts]
-     * and [out] index-aligned. Returns false (appending nothing) when engine2
-     * is off, models are missing, or anything fails — caller falls back to
-     * the old engine for this slice.
+     * and [out] index-aligned. HANDLED covers a full read, a partial read
+     * (read bubbles are kept, [lastSliceNote] says how many regions were
+     * unread) and an empty slice (0 bubbles is a real answer, not a failure).
+     * FAILED / MODELS_MISSING never fall back to an old engine.
+     * NOT_ENGINE2_MODE is the only outcome where the caller may run ML Kit,
+     * because the user explicitly chose it in the menu.
      */
     fun processSlice(
         context: Context,
@@ -136,25 +187,33 @@ internal object Engine2Bridge {
         src: String,
         texts: MutableList<String>,
         out: MutableList<WmBubble>,
-    ): Boolean {
-        if (!enabled(context)) return false
+    ): SliceOutcome {
         val lang = when (script) {
             OcrScript.KOREAN -> "ko"
             OcrScript.JAPANESE -> "ja"
             OcrScript.CHINESE -> "zh"
             OcrScript.LATIN -> "en"
         }
-        if (!modelsReady(context, lang)) return false
+        when (mode(context, lang)) {
+            Mode.MLKIT_EXPLICIT -> return SliceOutcome.NOT_ENGINE2_MODE
+            Mode.MODELS_MISSING -> {
+                lastSliceNote = missingMessage()
+                return SliceOutcome.MODELS_MISSING
+            }
+            Mode.ENGINE2 -> Unit
+        }
         val t0 = android.os.SystemClock.elapsedRealtime()
         return try {
-            val result = synchronized(this) { engine(context).processPage(bmp, lang) }
-            // Partial read = no claim on the slice: if the detector saw writing
-            // that OCR could not read, returning true would silently drop those
-            // bubbles. Fall back to the restored Scan/Live engine for the slice.
+            // Cleaning is deferred out of the scan path: diffusion inpaint per
+            // slice was a large part of the 10 s+ per screen. Bubble cover
+            // boxes (correct sampled bg) hide the old lettering at placement.
+            val result = synchronized(this) { engine(context).processPage(bmp, lang, clean = false) }
             val unread = result.regions.count { it.sourceText.isBlank() }
+            lastSliceNote = if (unread > 0)
+                "partial: $unread of ${result.regions.size} regions unread"
+            else ""
             if (unread > 0) {
-                OcrDiag.log("ENGINE2", "partial read: $unread of ${result.regions.size} regions unread, old engine fallback")
-                return false
+                OcrDiag.log("ENGINE2", "partial read kept: $unread of ${result.regions.size} regions unread")
             }
             val added = ArrayList<Pair<String, WmBubble>>()
             for (r in result.regions) {
@@ -187,7 +246,12 @@ internal object Engine2Bridge {
                     )
                 )
             }
-            if (added.isEmpty()) return false
+            // 0 bubbles (empty slice, or every region unread) is HANDLED:
+            // the slice was read by Engine v2; no old engine re-reads it.
+            if (added.isEmpty()) {
+                OcrDiag.log("ENGINE2", "lang=$lang bubbles=0 regions=${result.regions.size} ms=${android.os.SystemClock.elapsedRealtime() - t0}")
+                return SliceOutcome.HANDLED
+            }
             for ((text, bubble) in added) {
                 texts.add(text)
                 out.add(bubble)
@@ -197,7 +261,7 @@ internal object Engine2Bridge {
             // sliced panels the cover boxes (correct bg now) do the hiding.
             val wholeImage = x0 == 0 && y0 == 0 && sample == 1 &&
                 bmp.width == fullW && bmp.height == fullH
-            if (wholeImage && Prefs.bool(context, "wmTextRemoval2", true)) {
+            if (wholeImage && result.cleanedReady && Prefs.bool(context, "wmTextRemoval2", true)) {
                 try {
                     val cleaned = result.cleaned
                     val baos = ByteArrayOutputStream()
@@ -233,10 +297,12 @@ internal object Engine2Bridge {
                 "lang=$lang bubbles=${added.size} ms=${android.os.SystemClock.elapsedRealtime() - t0} " +
                     "slice=${bmp.width}x${bmp.height} whole=$wholeImage"
             )
-            true
+            SliceOutcome.HANDLED
         } catch (e: Throwable) {
-            OcrDiag.log("ENGINE2", "failed, old engine fallback: ${e.javaClass.simpleName} ${e.message}")
-            false
+            // Reported, never re-read by Lens/ML Kit behind the user's back.
+            lastSliceNote = "Engine v2 PP-OCR failed on this slice (${e.javaClass.simpleName})"
+            OcrDiag.log("ENGINE2", "failed, no fallback: ${e.javaClass.simpleName} ${e.message}")
+            SliceOutcome.FAILED
         }
     }
 }

@@ -7,14 +7,15 @@ let fail = 0;
 const check = (name, cond) => { console.log((cond ? 'PASS' : 'FAIL') + ' ' + name); if (!cond) fail++; };
 
 const routing = read('OcrRouting.kt');
-check('Lens empty fallback defaults ON', routing.includes('Prefs.get(it, "lensEmptyFallback", "1")'));
-check('no non-retryable silent empty', !routing.includes('panel left unread'));
-check('no 5-strike silent empty', !routing.includes('report("lens(paused)", false)\n                    return OcrResult(emptyList())'));
+// Engine2-only: Lens is gone from Scan/Live; ML Kit only if chosen in menu.
+check('no Lens branch in routing', !routing.includes('LensOcrEngine('));
+check('no silent Lens-empty fallback', !routing.includes('Google Lens returned no usable text'));
 check('ML Kit unavailable is announced', routing.includes('ML Kit OCR model unavailable'));
 
 const bridge = read('Engine2Bridge.kt');
-check('Engine2 primary when models downloaded', bridge.includes('else anyModelsReady(context)'));
+check('Engine2 selected unless ML Kit chosen', bridge.includes('Prefs.get(context, "ocrEngine", "engine2") != "mlkit"'));
 check('missing-model message names the menu path', bridge.includes('Menu → ADVANCED → WEBTOON TOOLS'));
+check('missing models: no substitute engine', bridge.includes('Google Lens / ML Kit will NOT be used instead'));
 
 const ext = read('WebModeExtractor.kt');
 check('chip shows detector boxes + OCR lines', ext.includes('Detector: ${retry.second} boxes · OCR'));
