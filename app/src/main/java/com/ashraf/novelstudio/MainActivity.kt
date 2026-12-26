@@ -2353,7 +2353,7 @@ one-word translation. Each marker must stay faithful to its own ${Langs.source(t
     private var deepSeekStallRecoveryUrl = ""
     private var deepSeekStallRecoveryCount = 0
     private var deepSeekStallBlockedSignature = ""
-    private val deepSeekVisiblePoll = object : Runnable {
+    private val deepSeekVisiblePoll: Runnable = object : Runnable {
         override fun run() {
             deepSeekPollLastRunAtMs = android.os.SystemClock.elapsedRealtime()
             // Watchdog stays armed while Live is on: if anything below throws
@@ -2652,7 +2652,7 @@ return t.length>=40?'TXT:'+t:'';
         }
     }
     /** Re-arms the Live poll if it stopped running while Live+auto are on. */
-    private val deepSeekPollWatchdog = object : Runnable {
+    private val deepSeekPollWatchdog: Runnable = object : Runnable {
         override fun run() {
             if (!DeepSeekRealtimeTranslation.isEnabled(this@MainActivity) || !webModeOn() ||
                 !Prefs.bool(this@MainActivity, "rtAutoOcrEnabled", true)) {
